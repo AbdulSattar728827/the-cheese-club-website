@@ -261,6 +261,16 @@ table.rt-std{width:100%;border-collapse:collapse;font-size:12.5px}
 .civ-chip input:checked+span{background:#5b4212;color:#ffdb78;border-color:#99701e}.civ-chip.off span{opacity:.35;text-decoration:line-through;cursor:not-allowed}
 .room-picks{display:grid;grid-template-columns:1fr 1fr;gap:8px 18px;margin:8px 0 12px;font-size:12.5px}.room-picks div{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid #ffffff0d}
 .room .tm-actions{justify-content:flex-start;flex-wrap:wrap;margin-top:6px}
+.pickstatus{margin:6px 0 8px;padding:9px 12px;border-radius:9px;border:1px solid #2c2a26;background:#111114;font-size:13px;color:#cfcac0;line-height:1.55}
+.pickstatus.saved{border-color:#2f8a52;background:#10261a;color:#d9f7e4}
+.pickstatus.changed,.pickstatus.selected{border-color:#8a682b;background:#1d1810}
+.pickstatus .ok{color:#8fe0b2;font-weight:800}
+.pickstatus.flash{animation:pickflash 1.8s ease-out}
+@keyframes pickflash{0%{box-shadow:0 0 0 4px #2f8a5288;background:#1d6a3a}100%{box-shadow:0 0 0 0 #2f8a5200}}
+@media (prefers-reduced-motion:reduce){.pickstatus.flash{animation:none}}
+.rpl.me.done{background:#10261a;border-radius:8px;padding-left:8px;padding-right:8px}
+.mypick{color:#8fe0b2;font-weight:800;margin-right:6px}
+.btn.success:disabled{opacity:.85;cursor:default}
 .btn.success{background:#1d5c36;border:1px solid #2f8a52;color:#e6ffee}.btn.success:hover{background:#25724a}
 .btn.danger{background:#4a1f1b;border:1px solid #8a3a32;color:#ffd8d2}.btn.danger:hover{background:#5d2722}
 .btn:disabled{opacity:.45;cursor:not-allowed}

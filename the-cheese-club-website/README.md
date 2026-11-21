@@ -409,4 +409,7 @@ Set when creating the tournament (old tournaments keep their old behaviour: 1v1 
   It is used in the match room (dropdown, team columns, ban chips, banned lists), the games of a cup match card ("G1: flag Mongols vs flag Rus"), the players of an
   All Random match card, the free-for-all pick / ban panel (which also uses the flag dropdown, `civPickerOf`), the dashboard's "Your last match" and the player page's
   "Favourite civ". Not covered: the free-for-all result form where an admin picks each place's civ (`.ordciv`) is still a plain `<select>`, which can't show images.
+- **Pick confirmation in the match room.** Above the civ dropdown a status line (`pickStatusHtml`, an `aria-live` region) says where your pick stands: "Choose a civ", "X selected, not saved yet",
+  "Your pick: X, Saved" or "Saved: X, you've selected Y: press Change pick". The button follows it (`Pick`, `Change pick`, or a disabled `✓ Picked`), the status line plays a short green
+  highlight when the pick shows as saved (it survives a quick redraw), and your own row in your team's column gets a ✓. `roomSel.saved` (what the server has) vs `roomSel.pick` (what the dropdown shows) drive it.
 

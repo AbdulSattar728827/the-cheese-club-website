@@ -183,11 +183,15 @@ function render(){
  </div></section>
  <section class="panel m-panel"><div class="panel-head"><h3>Login</h3></div><div class="m-body">
   <p>You're logged in with Discord as <b>${esc(me.username)}</b> (Discord ID ${esc(me.id_hint)}). There's no password to manage: Discord handles your login.</p>
-  <a class="btn secondary" href="/auth/logout?next=/">Log out</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn secondary" href="/auth/logout?next=/">Log out</a><button class="btn secondary" type="button" id="logoutAll">Log out on every device</button></div>
+  <p class="acct-note">Use this if you logged in on a shared or lost device: every browser you're logged in on, including this one, is logged out.</p>
  </div></section>`;
  wire();
  if(location.hash==='#alerts')$('alerts').scrollIntoView();
 }
+document.addEventListener('click',async e=>{const b=e.target.closest('#logoutAll');if(!b)return;
+ if(!confirm('Log out on every device, including this one?'))return;b.disabled=true;
+ try{await call('POST','/api/me/logout-everywhere',{});if(window.ccForgetMe)ccForgetMe();location.href='/'}catch(err){b.disabled=false;alert(err.message)}});
 function readForm(){return{enabled:$('alOn').getAttribute('aria-checked')==='true',queues:[...document.querySelectorAll('.qchip.on')].map(b=>b.dataset.q),
   alert_when:(document.querySelector('.opt.on')||{}).dataset?.when||'one_away',quiet_enabled:$('quietOn').getAttribute('aria-checked')==='true',
   quiet_start:Number($('qStart').value),quiet_end:Number($('qEnd').value),tz:TZ,via_dm:$('viaDm').checked,via_web:$('viaWeb').checked,via_browser:$('viaBrowser').checked}}

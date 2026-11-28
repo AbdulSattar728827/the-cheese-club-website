@@ -15,6 +15,7 @@ from typing import Optional
 
 import asyncpg
 import httpx
+import security
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, JSONResponse
@@ -419,6 +420,10 @@ async def lifespan(app: FastAPI):
                     last_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            # "Log out everywhere": a session is valid only while its epoch matches the member's (see current_user)
+            await conn.execute("ALTER TABLE website_users ADD COLUMN IF NOT EXISTS session_epoch INTEGER NOT NULL DEFAULT 0")
+            for r in await conn.fetch("SELECT user_id, session_epoch FROM website_users WHERE session_epoch > 0"):
+                _session_epochs[r["user_id"]] = r["session_epoch"]
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS member_achievements_seen (
                     user_id        TEXT NOT NULL,
@@ -439,6 +444,7 @@ async def lifespan(app: FastAPI):
         notifier = asyncio.create_task(_notification_loop())
         tourney = asyncio.create_task(_tournament_loop())
         error_writer = asyncio.create_task(_error_writer_loop())
+        asyncio.create_task(_config_check())
     yield
     if pool:
         refresher.cancel()
@@ -448,6 +454,14 @@ async def lifespan(app: FastAPI):
         error_writer.cancel()
         await pool.close()
     await http_client.aclose()
+
+
+async def _config_check():
+    """Warn the admins (in #website-exception-logs) about missing or weak secret variables, once per start."""
+    await asyncio.sleep(5)                           # the error writer is running by now
+    problems = security.config_warnings()
+    if problems:                                     # one message: the error log groups reports by where they're logged
+        log.error("Website settings need attention:\n%s", "\n".join(f"• {p}" for p in problems))
 
 
 async def refresh_hidden():
@@ -1791,6 +1805,7 @@ DISCORD_GUILD_ID = os.getenv("DISCORD_GUILD_ID", "").strip()
 DISCORD_INVITE_URL = os.getenv("DISCORD_INVITE_URL", "https://discord.gg/thecheeseclub").strip()
 SESSION_COOKIE, STATE_COOKIE = "cc_session", "cc_oauth"
 SESSION_SECONDS = 30 * 24 * 3600
+_session_epochs: dict = {}        # member id -> current session epoch (raised by "Log out everywhere")
 _SESSION_KEY = hashlib.sha256(
     b"cheese-club-session:" + (os.getenv("SESSION_SECRET") or _ID_KEY.hex()).encode()).digest()
 _search_log: dict = {}           # user id -> recent AoE4 search times (simple rate limit)
@@ -1820,8 +1835,28 @@ def _unsign(token: Optional[str]) -> Optional[dict]:
     return data if isinstance(data, dict) and data.get("exp", 0) > time.time() else None
 
 
+def _session(token: Optional[str]) -> Optional[dict]:
+    data = _unsign(token)
+    if data and data.get("uid") and int(data.get("v") or 0) < _session_epochs.get(data["uid"], 0):
+        return None                                  # logged out everywhere after this session started
+    return data
+
+
 def current_user(request: Request) -> Optional[dict]:
-    return _unsign(request.cookies.get(SESSION_COOKIE))
+    return _session(request.cookies.get(SESSION_COOKIE))
+
+
+def _uid_from_headers(headers: dict) -> Optional[str]:
+    """For the rate limiter: the logged-in member behind a request, from its raw headers."""
+    from http.cookies import SimpleCookie
+    jar = SimpleCookie()
+    try:
+        jar.load(headers.get("cookie", ""))
+    except Exception:
+        return None
+    morsel = jar.get(SESSION_COOKIE)
+    data = _session(morsel.value) if morsel else None
+    return data.get("uid") if data else None
 
 
 def _safe_next(value: Optional[str], default: str = "/dashboard") -> str:
@@ -1914,6 +1949,7 @@ async def auth_callback(request: Request, code: str = "", state: str = "", error
         await mark_website_user(str(user["id"]), force=True)
     except Exception:
         log.exception("Could not record website user")
+    session["v"] = _session_epochs.get(str(user["id"]), 0)
     response = RedirectResponse(saved.get("n") or "/dashboard", status_code=302)
     response.set_cookie(SESSION_COOKIE, _sign(session), **_cookie_args(request, SESSION_SECONDS))
     # a readable hint (no personal data) so the header can show the member state before the page has loaded
@@ -1974,6 +2010,23 @@ def _candidate(player: dict) -> dict:
     return {"profile_id": player.get("profile_id"), "name": player.get("name"), "country": player.get("country"),
             "solo_elo": rating("rm_solo", "rm_1v1"), "team_elo": rating("rm_team"),
             "last_game_at": player.get("last_game_at")}
+
+
+@app.post("/api/me/logout-everywhere")
+async def api_logout_everywhere(request: Request):
+    """End every session of this member, on every device (this one included)."""
+    user = require_login(request)
+    require_same_site(request)
+    epoch = await fetchval("""
+        INSERT INTO website_users (user_id, session_epoch) VALUES ($1, 1)
+        ON CONFLICT (user_id) DO UPDATE SET session_epoch = website_users.session_epoch + 1 RETURNING session_epoch
+    """, user["uid"], default=None)
+    if epoch:
+        _session_epochs[user["uid"]] = int(epoch)
+    response = JSONResponse({"message": "You've been logged out on every device."})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie("cc_in", path="/")
+    return response
 
 
 @app.get("/api/me/aoe4/search")
@@ -4201,7 +4254,7 @@ async def api_create_tournament(request: Request):
     user = require_admin(request)
     require_same_site(request)
     b = await request.json()
-    name = str(b.get("name") or "").strip()[:80]
+    name = security.clean_text(b.get("name"), 80)
     if len(name) < 3:
         raise HTTPException(status_code=400, detail="Give the tournament a name.")
     try:
@@ -4779,7 +4832,7 @@ async def api_team_register(request: Request, tid: int):
         problem = await _eligible(user) or await _division_problem(t, user["uid"])
         if problem:
             raise HTTPException(status_code=400, detail=problem)
-        name = " ".join(str(b.get("name") or "").split())[:40]
+        name = security.clean_text(b.get("name"), 40)
         if len(name) < 2:
             raise HTTPException(status_code=400, detail="Give your team a name.")
         if await fetchval("SELECT COUNT(*) FROM tournament_teams WHERE tournament_id=$1 AND LOWER(name)=LOWER($2) AND status NOT IN ('withdrawn','no_show')", tid, name, default=0):
@@ -5525,7 +5578,7 @@ CC_LOADER = ('<div id="ccLoader" role="status" aria-label="Loading"><div class="
 
 
 def render_page(filename: str, request: Request, **values) -> HTMLResponse:
-    text = _template(filename).replace("%%SITE_URL%%", site_url(request))
+    text = _template(filename).replace("%%SITE_URL%%", html.escape(site_url(request), quote=True))
     for key, value in values.items():
         text = text.replace(f"%%{key}%%", html.escape(str(value), quote=True))
     if 'id="ccLoader"' not in text:               # the page-load cheese: covers the page until it has loaded
@@ -5587,3 +5640,7 @@ async def player_page(player_id: str, request: Request):
             log.exception("Could not build link preview for player page")
     return render_page("player.html", request, OG_TITLE=title, OG_DESCRIPTION=description,
                        OG_PATH=f"/player/{player_id}")
+
+
+# Security headers, rate limits and the request size limit. Added last, so it wraps everything else (see security.py).
+security.install(app, user_of=_uid_from_headers)

@@ -433,3 +433,27 @@ Set when creating the tournament (old tournaments keep their old behaviour: 1v1 
   registered player gets one notification listing what changed; the Discord "Teams are set" post updates itself.
 - Code: the "Round start and round times" section in `main.py` (`_schedule_info`, `_round_gate`, `_admin_open_round`,
   `_save_schedule`, `_schedule_public`) and `static/round_admin.js` (the button and the editor). The bot needs no change.
+
+## Security (website and bot)
+**Website** (`security.py`, installed at the end of `main.py`):
+- Headers on every response: pages can't be shown inside other sites (`X-Frame-Options: DENY`, `frame-ancestors 'none'`),
+  `nosniff`, a strict referrer policy, HSTS over HTTPS, and a content policy that only allows outside resources from Google Fonts
+  and Cloudflare Web Analytics (images from any https site). If a new outside script or font is ever added, add its address to
+  `CSP` in `security.py`, or set `CSP_MODE=report` on the website service to stop enforcing while you fix it.
+- Rate limits (per minute): 60 write actions per member, 120 admin tournament actions per admin, 90 searches per visitor,
+  20 login attempts per visitor. Page loads and the pages' automatic refreshes are never limited. Over the limit: HTTP 429.
+- Requests over 64 KB, or of unknown size, are refused (413 / 411).
+- On every start the site checks `SESSION_SECRET`, `PUBLIC_ID_SECRET` (each 32+ characters, different from each other),
+  `SITE_URL` (https) and `ADMIN_DISCORD_IDS`, and posts one "Website settings need attention" report if something is off.
+- Team and tournament names are cleaned: invisible characters and Discord mention syntax (`@ < > \``) are removed.
+- **Settings → Log out on every device** ends every session of that member (`website_users.session_epoch`).
+
+**Bot** (`bot_security.py`, installed in `bot.py`):
+- Staff-only commands: `STAFF_COMMANDS` lists every admin command (all `aoe_*` force/stat/setup commands and the other cogs'
+  admin commands). Staff = Administrator or Manage Channels permission, or the 👑 Grandmaster / 👑 King / 🔨 Moderator role.
+  Everyone else gets "Only staff can use this command". Win/loss amounts are limited to 1–50. On start the bot logs a warning
+  if a command that calls itself admin-only isn't in the list. **A new admin command must be added to `STAFF_COMMANDS`.**
+- The bot never pings @everyone, @here or a role unless a message asks for it (the queue hype ping and the Tournaments-role
+  ping do), so names chosen by players can't mass-ping.
+- Error reports in #bot-exception-logs have database passwords, tokens and similar secrets removed.
+- Package versions are pinned in `requirements.txt`.

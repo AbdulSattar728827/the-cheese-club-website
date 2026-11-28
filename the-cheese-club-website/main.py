@@ -158,6 +158,9 @@ TOURNAMENT_TABLES = [
         id SERIAL PRIMARY KEY, tournament_id INTEGER, admin_id TEXT NOT NULL, action TEXT NOT NULL,
         detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )""",
+    # Round start: 'auto' (the next round opens when the one before finishes) or 'manual' (only its time or an admin opens it)
+    "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS round_start TEXT NOT NULL DEFAULT 'auto'",
+    "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS bracket_round_open INTEGER NOT NULL DEFAULT 0",
     """CREATE TABLE IF NOT EXISTS tournament_games (
         id SERIAL PRIMARY KEY,
         tmatch_id INTEGER NOT NULL REFERENCES tournament_matches(id) ON DELETE CASCADE,
@@ -2820,6 +2823,10 @@ async def _build_bracket(t: dict, seeded: list, unit: str) -> str:
                         ids[(rounds - 1, sl)], third, sl)
     positions = _seed_positions(size)
     await fetch("UPDATE tournaments SET status='live', started_at=NOW() WHERE id=$1", tid)
+    if manual_rounds(t):
+        first = _bracket_opens_at(t, 1, rounds)
+        if first is None or first <= datetime.now(timezone.utc):
+            await fetch("UPDATE tournaments SET bracket_round_open=1 WHERE id=$1", tid)
     for s in range(1, size // 2 + 1):
         a, b = positions[2 * s - 2], positions[2 * s - 1]
         pa = seeded[a - 1] if a <= len(seeded) else None
@@ -2848,6 +2855,11 @@ def _bracket_opens_at(t: dict, rnd: int, total: int):
 
 
 async def _bracket_round_due(t: dict, rnd: int) -> bool:
+    opened = int(await fetchval("SELECT bracket_round_open FROM tournaments WHERE id=$1", t["id"], default=0) or 0)
+    if rnd <= opened:
+        return True                         # already open (or opened early by an admin)
+    if manual_rounds(t):
+        return False                        # 'admin or timer': only the round gate opens a round
     when = _bracket_opens_at(t, rnd, await _bracket_total_rounds(t["id"]))
     return when is None or datetime.now(timezone.utc) >= when
 
@@ -2886,6 +2898,7 @@ async def _make_ready(mid: int, t: dict):
     """, mid, mins)
     if not rows:
         return
+    await fetch("UPDATE tournaments SET bracket_round_open=GREATEST(bracket_round_open, $2) WHERE id=$1", t["id"], m0[0]["round"])
     m = rows[0]
     names = await entrant_info([m["p1_id"], m["p2_id"]])
     for eid, other in ((m["p1_id"], m["p2_id"]), (m["p2_id"], m["p1_id"])):
@@ -2967,6 +2980,7 @@ async def tournament_tick():
             if t.get("format") == "ffa":
                 await fetch("""UPDATE tournament_ffa_matches SET status='ready' WHERE tournament_id=$1 AND status='starting'
                                AND updated_at < NOW() - INTERVAL '2 minutes'""", t["id"])
+                await _round_gate(t, await _schedule_info(t), lambda n, t=t: _ffa_round(t, n))      # timed rounds, admin reminders
                 continue
             # Games played in Discord: read their results
             games = await fetch("""
@@ -3049,6 +3063,8 @@ async def _team_swap(t: dict, team_id: int, out_u: str, in_u: str) -> str:
 async def _bracket_housekeeping(t: dict):
     """1v1 Cup / Team Cup: open matches whose round has come, and forfeit no-shows."""
     tid = t["id"]
+    if manual_rounds(t):
+        await _round_gate(t, await _schedule_info(t), lambda n: _cup_open_round(t, n))
     for r in await fetch("""SELECT id FROM tournament_matches WHERE tournament_id=$1 AND status='pending'
                             AND p1_id IS NOT NULL AND p2_id IS NOT NULL""", tid):
         await _make_ready(r["id"], t)
@@ -3072,6 +3088,240 @@ async def _bracket_housekeeping(t: dict):
         who = names.get(absent, {}).get("username", "The other side")
         await _finish_match(m["id"], win, t, note=f"No-show: {who} wasn't ready within {mins} minutes")
         await _notify_entrant(t, absent, f"Forfeit in {t['name']}", f"You weren't ready within {mins} minutes of the {m['round_name']} opening.", f"m{m['id']}-noshow")
+
+
+# ---------------------------------------------------------------------------
+# Round start and round times (every format with rounds).
+#   round_start 'auto'   : a round opens when the one before it finishes (and, if it has a time, not before that time).
+#                          This is how tournaments worked before, and what older tournaments keep.
+#   round_start 'manual' : "admin or timer". A round opens only at its scheduled time or when an admin presses
+#                          "Start round N now", and never while the round before it is still being played: a late
+#                          round waits and opens as soon as that round finishes. Admins get a bell notice when a
+#                          round without a time is waiting for them, and when a timed round is running late.
+#   Admins can change the round times (and the start, before check-in) after creating the tournament.
+# All of this is website-only: the bot simply starts whatever turns 'ready'.
+# ---------------------------------------------------------------------------
+def manual_rounds(t: dict) -> bool:
+    return (t.get("round_start") or "auto") == "manual"
+
+
+def _round_time(t: dict, r: int):
+    """All Random / FFA: when round r opens (None = no time set)."""
+    times = t.get("round_times") or []
+    return times[r - 1] if 0 < r <= len(times) else None
+
+
+async def _tell_admins(t: dict, ref: str, title: str, body: str):
+    for a in ADMIN_IDS:
+        await _tnotify(a, "tournament", title, body, t["id"], f"t{t['id']}-{ref}")
+
+
+async def _schedule_info(t: dict) -> dict:
+    """A tournament's rounds: how many, their names and times, which have opened, and whether the last opened one is
+    finished. Used by the ticks, the Start-round button and the schedule editor, so they always agree."""
+    tid, fmt = t["id"], t.get("format")
+    live = t.get("status") == "live"
+    started = t.get("status") in ("live", "finished")
+    if fmt in ("random3v3", "ffa"):
+        total = int(t.get("rounds") or 1)
+        opened = int(t.get("current_round") or 0) if started else 0
+        labels = [f"Round {r}" for r in range(1, total + 1)]
+        first = (t.get("started_at") if started else None) or t["starts_at"]             # round 1 = the (actual) start
+        times = [first] + [_round_time(t, r) for r in range(2, total + 1)]
+        if not opened:
+            cur_done = False
+        elif fmt == "random3v3":
+            cur_done = await _round_complete(tid, opened)
+        else:
+            cur_done = (await fetchval("SELECT status FROM tournament_ffa_matches WHERE tournament_id=$1 AND round=$2",
+                                       tid, opened, default=None)) == "done"
+    else:
+        rows = await fetch("SELECT round, round_name, status, note, is_third FROM tournament_matches WHERE tournament_id=$1 ORDER BY round, slot", tid)
+        if rows:
+            total = max(r["round"] for r in rows)
+            names = {}
+            for r in rows:
+                if not r["is_third"]:
+                    names.setdefault(r["round"], r["round_name"])
+            labels = [names.get(r, f"Round {r}") for r in range(1, total + 1)]
+            played = [r["round"] for r in rows if r["status"] in ("ready", "starting", "playing")
+                      or (r["status"] == "done" and r["note"] != "Bye")]
+            opened = max([int(t.get("bracket_round_open") or 0)] + played)
+            # a bracket that started with round 1 waiting for its time: "round 0" counts as finished
+            cur_done = True if not opened else all(r["status"] == "done" for r in rows if r["round"] == opened)
+        else:                                       # before the start: the full bracket for the most entrants
+            total = max(1, (int(t["max_players"]) - 1).bit_length())
+            labels = [_round_name(r, total, 2 ** total) for r in range(1, total + 1)]
+            opened, cur_done = 0, False
+        times = [_bracket_opens_at(t, r, total) for r in range(1, total + 1)]
+    nxt = opened + 1 if live and opened < total else None
+    return {"format": fmt, "total": total, "opened": opened, "cur_done": cur_done, "labels": labels,
+            "times": times, "next": nxt}
+
+
+async def _round_gate(t: dict, info: dict, open_fn) -> bool:
+    """Opens the next round if it may open now (see the rules above). Returns True if it did."""
+    nxt = info["next"]
+    if not nxt or (info["opened"] < 1 and info["format"] in ("random3v3", "ffa")):
+        return False
+    when = info["times"][nxt - 1]
+    now = datetime.now(timezone.utc)
+    label = info["labels"][nxt - 1]
+    prev = info["labels"][info["opened"] - 1] if info["opened"] >= 1 else "The start"
+    if info["cur_done"]:
+        if when and now < when:
+            return False                            # finished early: wait for the round's time
+        if when or not manual_rounds(t):
+            await open_fn(nxt)
+            return True
+        await _tell_admins(t, f"r{nxt}-waiting", f"▶️ {prev} is done: start {label}",
+                           f"{t['name']}: press “Start {label} now” on the tournament page when the players are ready.")
+        return False
+    if manual_rounds(t) and when and now >= when:
+        await _tell_admins(t, f"r{nxt}-late", f"⏰ {label} is waiting for {prev}",
+                           f"{t['name']}: {label} was due to start, but {prev.lower()} isn't finished. It opens as soon as it is.")
+    return False
+
+
+async def _cup_open_round(t: dict, n: int):
+    """1v1 Cup / Team Cup: open round n (its matches whose two sides are known become ready)."""
+    await fetch("UPDATE tournaments SET bracket_round_open=GREATEST(bracket_round_open, $2) WHERE id=$1", t["id"], n)
+    for r in await fetch("""SELECT id FROM tournament_matches WHERE tournament_id=$1 AND round=$2 AND status='pending'
+                            AND p1_id IS NOT NULL AND p2_id IS NOT NULL""", t["id"], n):
+        await _make_ready(r["id"], t)
+
+
+async def _admin_open_round(t: dict) -> str:
+    """An admin presses "Start round N now": allowed once the round before it is finished, in either mode."""
+    if t["status"] != "live":
+        raise HTTPException(status_code=400, detail="Rounds can be started once the tournament is running.")
+    info = await _schedule_info(t)
+    nxt = info["next"]
+    if not nxt:
+        raise HTTPException(status_code=400, detail="There's no round left to start.")
+    label = info["labels"][nxt - 1]
+    if not info["cur_done"]:
+        raise HTTPException(status_code=400, detail=f"{info['labels'][info['opened'] - 1]} isn't finished yet, so {label} can't start.")
+    now = datetime.now(timezone.utc)
+    when = info["times"][nxt - 1]
+    fmt = t.get("format")
+    if when and when > now and (t.get("round_times") or []):        # started early: the schedule shows when it really opened
+        times = list(t["round_times"])
+        idx = nxt - 1 if fmt in ("random3v3", "ffa") else nxt - 1 + (len(times) - info["total"])
+        if 0 <= idx < len(times):
+            times[idx] = now
+            await fetch("UPDATE tournaments SET round_times=$2 WHERE id=$1", t["id"], times)
+            t = {**t, "round_times": times}
+    if fmt == "random3v3":
+        await (_open_round(t, nxt) if t.get("roster_locked_at") else _generate_round(t, nxt))
+    elif fmt == "ffa":
+        await _ffa_round(t, nxt)
+    else:
+        await _cup_open_round(t, nxt)
+    return f"{label} has started. The players have been notified."
+
+
+def _when_text(d) -> str:
+    return f"{d:%a %d %b %H:%M} UTC" if d else "no set time"
+
+
+async def _participant_ids(t: dict) -> list:
+    if is_team_fmt(t):
+        rows = await fetch("""SELECT DISTINCT m.user_id FROM tournament_team_members m JOIN tournament_teams tt ON tt.id = m.team_id
+                              WHERE m.tournament_id=$1 AND m.status='accepted' AND tt.status IN ('forming','registered','waitlist','playing')""", t["id"])
+    else:
+        rows = await fetch("SELECT user_id FROM tournament_players WHERE tournament_id=$1 AND status IN ('registered','waitlist','playing')", t["id"])
+    return [r["user_id"] for r in rows]
+
+
+async def _save_schedule(t: dict, b: dict) -> str:
+    """Admin: change how rounds start, the round times (rounds that haven't opened) and the start (before check-in).
+    b = {"round_start": "auto"|"manual", "starts_at": iso, "times": [iso or null, ...]}  (times[0] = round 1)."""
+    if t["status"] not in ("signup", "checkin", "live"):
+        raise HTTPException(status_code=400, detail="This tournament is over, so its schedule can't change.")
+    mode = b.get("round_start") or t.get("round_start") or "auto"
+    if mode not in ("auto", "manual"):
+        raise HTTPException(status_code=400, detail="Choose how rounds start.")
+    info = await _schedule_info(t)
+    total, labels, old = info["total"], info["labels"], info["times"]
+    first_is_start = t.get("format") in ("random3v3", "ffa")
+    now = datetime.now(timezone.utc)
+
+    def parse(v, what):
+        if v in (None, ""):
+            return None
+        try:
+            return _aware(datetime.fromisoformat(str(v).replace("Z", "+00:00")))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{what}: that isn't a valid date and time.")
+
+    same = lambda a, c: (a is None and c is None) or (a is not None and c is not None and abs((a - c).total_seconds()) < 60)
+    start = t["starts_at"]
+    asked = parse(b.get("starts_at"), "Start") if b.get("starts_at") else None
+    if asked and not same(asked, start):
+        if t["status"] != "signup":
+            raise HTTPException(status_code=400, detail="The start time can only be changed before check-in opens.")
+        if asked < now + timedelta(minutes=5):
+            raise HTTPException(status_code=400, detail="The start time must be at least 5 minutes from now.")
+        start = asked
+    began = t.get("started_at") if t["status"] == "live" else None     # started (perhaps early): round 1 opened then
+    sent = list(b.get("times") or [])
+    new, changed = [], []
+    for r in range(1, total + 1):
+        if first_is_start and r == 1:
+            new.append(began or start)
+            continue
+        if r <= info["opened"] or r - 1 >= len(sent):          # opened rounds keep their time; rounds not sent are unchanged
+            new.append(old[r - 1])
+            continue
+        v = parse(sent[r - 1], labels[r - 1])
+        if not same(v, old[r - 1]):
+            if v is not None and v < now + timedelta(minutes=1):
+                raise HTTPException(status_code=400, detail=f"{labels[r - 1]}: pick a time in the future.")
+            changed.append((labels[r - 1], v))
+        new.append(v)
+    seq = [(r, x) for r, x in enumerate(new, 1) if x]
+    for (a, x), (c, y) in zip(seq, seq[1:]):
+        if y <= x:
+            raise HTTPException(status_code=400, detail=f"{labels[c - 1]} has to start after {labels[a - 1]}.")
+    if not first_is_start and seq and seq[0][1] < (began or start) and seq[0][0] > info["opened"]:
+        raise HTTPException(status_code=400, detail=f"{labels[seq[0][0] - 1]} can't start before the tournament does.")
+    keep = new if any(x for x in (new[1:] if first_is_start else new)) else []
+    await fetch("UPDATE tournaments SET round_times=$2::timestamptz[], starts_at=$3, round_start=$4 WHERE id=$1",
+                t["id"], keep, start, mode)
+    if not same(start, t["starts_at"]):
+        changed.insert(0, ("Start", start))
+    if changed:
+        body = " · ".join(f"{lbl}: {_when_text(v)}" for lbl, v in changed)
+        ref = f"t{t['id']}-sched-{int(time.time())}"
+        for uid in await _participant_ids(t):
+            await _tnotify(uid, "tournament", f"🕒 Schedule changed: {t['name']}", body, t["id"], ref)
+    out = "Schedule saved."
+    if mode != (t.get("round_start") or "auto"):
+        out += " Rounds now start " + ("only at their time or when an admin starts them." if mode == "manual"
+                                       else "automatically when the round before finishes.")
+    if changed:
+        out += " Players were notified of the new times."
+    return out
+
+
+async def _schedule_public(t: dict) -> Optional[dict]:
+    """For the tournament page: every round with its time, what has opened, and the next round."""
+    if t["status"] == "cancelled":
+        return None
+    info = await _schedule_info(t)
+    nxt = info["next"]
+    manual = manual_rounds(t)
+    out = {"round_start": t.get("round_start") or "auto", "first_is_start": t.get("format") in ("random3v3", "ffa"),
+           "start_editable": t["status"] == "signup", "opened": info["opened"],
+           "rounds": [{"round": i + 1, "label": info["labels"][i], "time": info["times"][i], "opened": i + 1 <= info["opened"]}
+                      for i in range(info["total"])], "next": None}
+    if nxt:
+        when = info["times"][nxt - 1]
+        out["next"] = {"round": nxt, "label": info["labels"][nxt - 1], "time": when, "prev_done": info["cur_done"],
+                       "prev_label": info["labels"][info["opened"] - 1] if info["opened"] >= 1 else None,
+                       "waiting_admin": bool(manual and info["cur_done"] and not when)}
+    return out
 
 
 async def _tournament_loop():
@@ -3318,7 +3568,15 @@ async def _advance_locked(t: dict) -> str:
     opened = []
     while cur < rounds:
         nxt = cur + 1
-        due = _round_due(t, nxt) if scheduled else (nxt == 1 or await _round_complete(tid, cur))
+        if nxt > 1 and manual_rounds(t):
+            # 'admin or timer': the gate opens it (or tells the admins it's waiting), one round at a time
+            info = await _schedule_info({**t, "status": "live", "current_round": cur})
+            if await _round_gate(t, info, lambda n: _open_round(t, n)):
+                cur = nxt
+                opened.append(nxt)
+            break
+        when = _round_time(t, nxt) if scheduled else None
+        due = nxt == 1 or (datetime.now(timezone.utc) >= when if when else await _round_complete(tid, cur))
         if not due:
             break
         await _open_round(t, nxt)
@@ -3607,12 +3865,12 @@ async def _tick_random(t: dict):
             SELECT COUNT(*) FROM tournament_team_matches WHERE tournament_id=$1 AND round=$2 AND status NOT IN ('done','void')
         """, tid, r, default=1)
         total = await fetchval("SELECT COUNT(*) FROM tournament_team_matches WHERE tournament_id=$1 AND round=$2", tid, r, default=0)
-        if total and not left:
-            if r < int(t["rounds"]):
-                if _round_due(t, r + 1):          # rounds with a scheduled time wait for it
-                    await _generate_round(t, r + 1)
-            else:
-                await _finish_random(t)
+        if total and not left and r >= int(t["rounds"]):
+            await _finish_random(t)
+        elif manual_rounds(t):
+            await _round_gate(t, await _schedule_info(t), lambda n: _generate_round(t, n))
+        elif total and not left and _round_due(t, r + 1):       # rounds with a scheduled time wait for it
+            await _generate_round(t, r + 1)
 
 
 def _t_public(t: dict) -> dict:
@@ -3620,7 +3878,8 @@ def _t_public(t: dict) -> dict:
             "bo_default", "bo_semi", "bo_final", "rules", "prizes", "status", "started_at", "finished_at", "created_at",
             "rounds", "current_round", "round_maps", "map_pool", "team_size", "ffa_points", "min_rating", "max_rating",
             "ffa_unique_civs", "ffa_civ_bans", "roster_locked_at", "round_times",
-            "map_mode", "map_bans", "game_maps", "civ_bans", "civ_unique", "noshow_minutes", "seeding", "third_place")
+            "map_mode", "map_bans", "game_maps", "civ_bans", "civ_unique", "noshow_minutes", "seeding", "third_place",
+            "round_start")
     out = {k: t.get(k) for k in keys}
     out["points_win"] = float(t.get("points_win") or 1)
     out["locked"] = bool(t.get("roster_locked_at"))
@@ -3886,6 +4145,7 @@ async def api_tournament(request: Request, tid: int):
                "my_slot": (1 if uid in mem.get(my_match["p1_id"], []) else 2) if my_match else None,
                "eligible": eligible},
         "is_admin": is_admin(user), "now": datetime.now(timezone.utc),
+        "schedule": await _schedule_public(t),
     }
 
 
@@ -4022,6 +4282,7 @@ async def api_create_tournament(request: Request):
             table = [8, 6, 4, 3, 2, 1, 0, 0]
         await fetch("UPDATE tournaments SET ffa_points=$2, ffa_unique_civs=$3, ffa_civ_bans=$4 WHERE id=$1",
                     tid, (table + [0] * 8)[:8], bool(b.get("ffa_unique_civs")), bool(b.get("ffa_civ_bans")))
+    await fetch("UPDATE tournaments SET round_start=$2 WHERE id=$1", tid, b.get("round_start") if b.get("round_start") in ("auto", "manual") else "auto")
     await _log_admin(tid, user["uid"], "create", {k: v for k, v in b.items()})
     return {"id": tid}
 
@@ -4613,8 +4874,11 @@ async def _ffa_round(t: dict, r: int) -> str:
     maps = list(t.get("round_maps") or [])
     chosen = maps[r - 1] if len(maps) >= r and maps[r - 1] and maps[r - 1] != "random" else None
     map_name = chosen or _random.choice(list(t.get("map_pool") or []) or DEFAULT_MAPS)
-    await fetch("INSERT INTO tournament_ffa_matches (tournament_id, round, players, map, civ_phase) VALUES ($1,$2,$3,$4,$5)",
-                tid, r, players, map_name, "ban" if t.get("ffa_civ_bans") else "pick")
+    made = await fetch("""INSERT INTO tournament_ffa_matches (tournament_id, round, players, map, civ_phase) VALUES ($1,$2,$3,$4,$5)
+                          ON CONFLICT (tournament_id, round) DO NOTHING RETURNING id""",
+                       tid, r, players, map_name, "ban" if t.get("ffa_civ_bans") else "pick")
+    if not made:
+        return f"Round {r} already exists."
     await fetch("UPDATE tournaments SET current_round=$2 WHERE id=$1", tid, r)
     rounds = int(t.get("rounds") or 1)
     for uid in players:
@@ -4661,7 +4925,7 @@ async def _ffa_finalize(t: dict, mid: int, placements: dict, note: str = None):
     elif r >= int(t.get("rounds") or 1):
         await _finish_ffa(t)
     elif int(t["current_round"]) == r:
-        await _ffa_round(t, r + 1)
+        await _round_gate(t, await _schedule_info(t), lambda n: _ffa_round(t, n))
 
 
 async def _finish_ffa(t: dict, quiet: bool = False):
@@ -4991,6 +5255,10 @@ async def api_tournament_admin(request: Request, tid: int):
                 _match_cache["rows"] = None
             await fetch("DELETE FROM tournaments WHERE id=$1", tid)
             return {"message": "Tournament deleted" + (f", along with its {removed} game{'s' if removed != 1 else ''} in match history." if b.get("delete_games") else "."), "deleted": True}
+        if action == "open_round":
+            return {"message": await _admin_open_round(t)}
+        if action == "set_schedule":
+            return {"message": await _save_schedule(t, b)}
         if t.get("format") == "ffa" and action in ("ffa_remove", "ffa_start_now"):
             m = await _ffa_match(tid, int(b.get("match_id") or 0))
             if action == "ffa_remove":

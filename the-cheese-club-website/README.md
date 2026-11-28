@@ -413,3 +413,23 @@ Set when creating the tournament (old tournaments keep their old behaviour: 1v1 
   "Your pick: X, Saved" or "Saved: X, you've selected Y: press Change pick". The button follows it (`Pick`, `Change pick`, or a disabled `✓ Picked`), the status line plays a short green
   highlight when the pick shows as saved (it survives a quick redraw), and your own row in your team's column gets a ✓. `roomSel.saved` (what the server has) vs `roomSel.pick` (what the dropdown shows) drive it.
 
+
+## Round start and editing round times
+- **How rounds start** (`tournaments.round_start`, chosen on the create form, changeable later):
+  - `manual` ("At their time, or when an admin starts them", the default for new tournaments): a round opens only at its
+    scheduled time or when an admin presses **Start <round> now** on the tournament page. A round never opens while the
+    round before it is still being played: a round whose time has passed waits and opens as soon as that round finishes.
+  - `auto` ("Automatically when the round before finishes"): the old behaviour, kept by every tournament created before this
+    change. A round with a time still waits for it; locked All Random rounds with a time open at it even if the round before
+    is still running, exactly as before.
+- Works for every format with rounds: All Random (locked or not), Free-for-all with more than one round, and the 1v1 Cup and
+  Team Cup (a whole bracket round opens together; `tournaments.bracket_round_open` remembers the highest open round).
+- **Admin bell notices:** "<round> is done: start <next>" when a round without a time is waiting, and "<next> is waiting for
+  <round>" when a timed round is late. Each is sent once.
+- **Start <round> now** (admin action `open_round`) works in both modes once the round before is finished. Starting a round
+  before its time records the real opening time in the schedule.
+- **Edit schedule** (admin action `set_schedule`): change how rounds start, the start time (only before check-in opens), and the
+  time of every round that hasn't opened (or remove it with "No time"). Times must be in the future and in order. Every
+  registered player gets one notification listing what changed; the Discord "Teams are set" post updates itself.
+- Code: the "Round start and round times" section in `main.py` (`_schedule_info`, `_round_gate`, `_admin_open_round`,
+  `_save_schedule`, `_schedule_public`) and `static/round_admin.js` (the button and the editor). The bot needs no change.

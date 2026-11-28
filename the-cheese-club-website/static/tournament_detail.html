@@ -314,6 +314,7 @@ table.rt-std{width:100%;border-collapse:collapse;font-size:12.5px}
 </style>
 <link rel="stylesheet" href="/static/common.css">
 <script src="/static/common.js"></script>
+<script src="/static/round_admin.js"></script>
 </head>
 <body>
 <div class="shell">
@@ -514,6 +515,7 @@ function reportBox(m){
  return `<div class="tm-card" style="margin:10px 0 0"><h4>Game result</h4><p>${text}</p><div class="tm-actions" style="justify-content:flex-start;flex-wrap:wrap">${btns}</div></div>`}
 const schedLine=m=>{
  if(m.status==='pending'&&m.p1&&m.p2&&m.opens_at&&new Date(m.opens_at)>new Date())return `<div class="civs">🕒 Opens ${esc(when(m.opens_at))}</div>`;
+ if(m.status==='pending'&&m.p1&&m.p2&&ccRoundWaits(m.round))return `<div class="civs">🕒 Opens when an admin starts this round</div>`;
  if(m.status==='ready'&&m.ready_by&&D.tournament.noshow_minutes)return `<div class="civs">⏱ If only one side is ready by ${esc(when(m.ready_by))}, that side wins</div>`;
  return ''};
 function box(m){
@@ -544,7 +546,7 @@ function seriesRulesHtml(t){
  const mm={veto:(team?'captains':'players')+' veto maps until one is left (a coin flip decides who bans first)',ban:`each captain bans ${t.map_bans} map${t.map_bans===1?'':'s'}, then a random map is drawn from the rest`,
   fixed:'set by the tournament: '+(t.game_maps||[]).map((m,i)=>`game ${i+1} ${m==='random'?'random':esc(m)}`).join(', '),random:'a random map from the pool for every game',free:'no map step: players agree on the map in the lobby'}[mode];
  const cb=t.civ_bans==null?(team?2:1):t.civ_bans,cu={off:'',won:" A civ you won with can't be used again in the same series.",all:' No civ can be used twice in the same series.'}[t.civ_unique||'off'];
- const rt=(t.round_times||[]).length?`<li><b>Schedule:</b> ${t.round_times.map(x=>esc(when(x))).join(' → ')} (your time). A round's matches open at its time.</li>`:'';
+ const rt=(t.round_times||[]).length?`<li><b>Schedule:</b> ${t.round_times.filter(Boolean).map(x=>esc(when(x))).join(' → ')} (your time). A round's matches open at its time.${t.round_start==='manual'?' A round without a time opens when an admin starts it.':''}</li>`:'';
  return `<li><b>Maps:</b> ${mm}.</li><li><b>Civ bans:</b> ${cb?cb+' per '+(team?'captain':'player')+', hidden until both sides lock in':'none'}.${cu}</li>${t.seeding==='random'?'<li><b>Seeding:</b> random.</li>':t.seeding==='manual'?'<li><b>Seeding:</b> set by the admins.</li>':''}${t.third_place?'<li><b>Third place:</b> the two semifinal losers play for third.</li>':''}${t.noshow_minutes?`<li><b>No-show:</b> if only one side is ready ${t.noshow_minutes} minutes after a match opens, that side wins.</li>`:''}${rt}`}
 function rulesTab(){return rulesTabBase()+`<div class="info-body" style="padding:0 20px 18px"><ul>${seriesRulesHtml(D.tournament)}</ul></div>`}
 function rulesTabBase(){const t=D.tournament;
@@ -576,6 +578,7 @@ function adminPanel(){
   ${st!=='live'?`<button class="btn primary" type="button" data-admin="start" data-confirm="${D.tournament.locked?'Start now? Round 1 opens straight away.':'Start now? Players who haven\'t checked in will lose their spot.'}">Start now</button>`:''}
   ${rtLockTools()}
   ${bracketTools()}
+  ${ccRoundAdmin()}
   ${st==='live'&&isRT(D.tournament)&&!D.tournament.locked?'<button class="btn secondary" type="button" data-admin="regenerate_round" data-confirm="Make new teams for this round? Only possible before anyone presses Ready.">Regenerate this round\'s teams</button>':''}
   ${removable.length?`<select id="rmSel" aria-label="Player">${removable.map(p=>`<option value="${p.user_id}">${esc(p.username)}</option>`).join('')}</select><button class="btn danger" type="button" data-admin="remove_player" data-confirm="Remove ${isTeam(D.tournament)?'this team':'this player'}?${st==='live'&&!isFFA(D.tournament)?' Their opponent advances.':''}">Remove ${isTeam(D.tournament)?'team':'player'}</button>`:''}
   <button class="btn danger" type="button" data-admin="cancel" data-confirm="Cancel the whole tournament?">Cancel tournament</button>${del}</div></section>`}
@@ -693,7 +696,7 @@ function ffaRules(){const t=D.tournament;return `<div class="info-body" style="p
 let rtRound=null;
 function rtSched(upcomingOnly){
  const R=D.random,t=D.tournament;let S=R.my_schedule||[];if(upcomingOnly)S=S.filter(s=>s.status!=='done'&&s.status!=='void');if(!S.length)return '';
- const rows=S.map(s=>{const w=s.opens_at?when(s.opens_at):(s.status==='scheduled'?'when the round before ends':'');
+ const rows=S.map(s=>{const w=s.opens_at?when(s.opens_at):(s.status==='scheduled'?ccAfterText('when the round before ends'):'');
   if(s.bye)return `<div class="sch"><b>Round ${s.round}</b><span>${esc(w)}</span><span>🪑 Sitting out · you get ${t.points_bye} point${t.points_bye===1?'':'s'}</span></div>`;
   const st=s.status==='done'?(s.won===true?' · <b style="color:#8fe0b2">won</b>':s.won===false?' · <b style="color:#f0a090">lost</b>':' · no result'):['ready','starting','playing'].includes(s.status)?' · <b style="color:#8fe0b2">open now</b>':'';
   return `<div class="sch"><b>Round ${s.round}</b><span>${esc(w)}</span><span><b>You${s.with.length?', ':''}${s.with.map(p=>esc(p.username)).join(', ')}</b> vs ${s.against.map(p=>esc(p.username)).join(', ')}${s.map?` · 🗺️ ${esc(s.map)}`:''}${st}</span></div>`}).join('');
@@ -740,7 +743,7 @@ function swapTool(m,round){
 function rtMatch(m,round){
  const live=m.status==='playing'||m.status==='starting';
  const sch=m.status==='scheduled';
- const [stxt,scol]=m.status==='done'?['✓ Finished','#8fe0b2']:m.status==='void'?['No result','#8f8b82']:live?['● Game live','#8fe0b2']:sch?[`Opens ${round.opens_at?when(round.opens_at):'after the round before'}`,'#8f8b82']:[`Waiting for ready · ${m.ready_count}/${m.team1.length*2}`,'#b9bde8'];
+ const [stxt,scol]=m.status==='done'?['✓ Finished','#8fe0b2']:m.status==='void'?['No result','#8f8b82']:live?['● Game live','#8fe0b2']:sch?[`Opens ${round.opens_at?when(round.opens_at):ccAfterText('after the round before')}`,'#8f8b82']:[`Waiting for ready · ${m.ready_count}/${m.team1.length*2}`,'#b9bde8'];
  const c1=m.winner_team===1?'rt-win':m.winner_team===2?'rt-lose':'',c2=m.winner_team===2?'rt-win':m.winner_team===1?'rt-lose':'';
  let admin='';
  if(D.is_admin&&(D.tournament.status==='live'||D.tournament.locked)){
@@ -768,7 +771,7 @@ function rtMain(){
  const sel=R.rounds.find(r=>r.round===rtRound);
  const tabs=R.rounds.map(r=>`<button type="button" class="${r.round===rtRound?'on':r.state==='done'?'done':''}" data-rround="${r.round}" title="${r.opens_at?'Opens '+esc(when(r.opens_at)):''}">Round ${r.round}${r.state==='done'?' ✓':r.state==='open'&&t.status==='live'?' · live':''}</button>`).join('')+
   Array.from({length:Math.max(0,t.rounds-R.rounds.length)},(_,i)=>{const n=R.rounds.length+i+1,w=(t.round_times||[])[n-1];return `<span title="${w?'Opens '+esc(when(w)):''}">Round ${n}</span>`}).join('');
- const meta=[sel.map?`🗺️ Map: <b style="color:#fff">${esc(sel.map)}</b>`:'',sel.opens_at?`🕒 ${sel.state==='scheduled'?'Opens':'Opened'} <b style="color:#fff">${esc(when(sel.opens_at))}</b> your time`:(sel.state==='scheduled'?'🕒 Opens when the round before it is finished':'')].filter(Boolean).join(' · ');
+ const meta=[sel.map?`🗺️ Map: <b style="color:#fff">${esc(sel.map)}</b>`:'',sel.opens_at?`🕒 ${sel.state==='scheduled'?'Opens':'Opened'} <b style="color:#fff">${esc(when(sel.opens_at))}</b> your time`:(sel.state==='scheduled'?'🕒 Opens '+ccAfterText('when the round before it is finished'):'')].filter(Boolean).join(' · ');
  const byes=sel.byes.length?`<div class="rt-byes">🪑 <b>${sel.state==='scheduled'?'Sitting out':'Sat out'} round ${sel.round}:</b> ${sel.byes.map(b=>esc(b.username)+(b.substituted_into?' (subbed in)':'')).join(', ')}. ${sel.state!=='done'?`They get ${t.points_bye} point${t.points_bye===1?'':'s'}, can be called in as substitutes, and won't sit out again until everyone else has.`:''}</div>`:'';
  const doneRounds=R.rounds.filter(r=>r.state==='done').length;
  return `${t.status==='finished'?rtPodium():''}<div class="rt-grid"><div><div class="rt-tabs">${tabs}</div>${meta?`<p style="margin:-4px 0 12px;color:#a29e95;font-size:12.5px">${meta}</p>`:''}<div class="rt-mlist">${sel.matches.map(m=>rtMatch(m,sel)).join('')}</div>${byes}</div>
@@ -778,7 +781,7 @@ function rtRules(){const t=D.tournament;
   <li><b>Format:</b> everyone signs up alone. Each round, the website makes new random ${esc(t.mode)} teams, balanced by AoE4World rating, and avoids giving you the same teammates twice.</li>
   <li><b>Rounds:</b> ${t.rounds}. Each round, every team plays one match.</li>
   <li><b>Civs:</b> ${t.civ_bans==null||t.civ_bans>0?`each captain bans ${t.civ_bans==null?2:t.civ_bans} civ${(t.civ_bans==null?2:t.civ_bans)===1?'':'s'} for the other team (hidden until both lock in)`:'no civ bans'}; ${{off:'any civ can be picked in any round',won:'a civ you won with can\'t be used again',all:'no civ can be used twice in the tournament'}[t.civ_unique||'off']}.</li>
-  ${(t.round_times||[]).length?`<li><b>Schedule:</b> ${t.round_times.map((x,i)=>'round '+(i+1)+' '+esc(when(x))).join(' · ')} (your time). A round opens at its time: you get a notification and a Discord DM, then press I\'m ready.</li>`:''}
+  ${(t.round_times||[]).length?`<li><b>Schedule:</b> ${t.round_times.map((x,i)=>x?'round '+(i+1)+' '+esc(when(x)):'').filter(Boolean).join(' · ')} (your time). A round opens at its time: you get a notification and a Discord DM, then press I\'m ready.</li>`:''}
   <li><b>Roster:</b> ${t.locked?'the roster is locked and the teams for every round are shown on this page. If a player can\'t play, an admin replaces them with a candidate, or puts in a stand-in for a single round (the absent player scores nothing for it).':'when an admin locks the roster, the teams for every round are created and shown here at once. Players who sign up after that become candidates.'}</li>
   <li><b>Points (individual):</b> win = ${t.points_win}, loss = 0, sitting out = ${t.points_bye}. Your points are yours, even though you play in a team.</li>
   <li><b>Sitting out:</b> if the number of players isn't a multiple of ${(t.team_size||3)*2}, a few players sit out each round. Whoever has sat out the least goes first, and nobody sits out twice in a row if it can be avoided. Players sitting out can be called in as substitutes.</li>

@@ -89,7 +89,6 @@ TOURNAMENT_TABLES = [
     "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS seeding TEXT NOT NULL DEFAULT 'rating'",
     "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS third_place BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE tournament_players ADD COLUMN IF NOT EXISTS manual_seed INTEGER",
-    "ALTER TABLE tournament_teams ADD COLUMN IF NOT EXISTS manual_seed INTEGER",
     "ALTER TABLE tournament_matches ADD COLUMN IF NOT EXISTS ready_by TIMESTAMPTZ",
     "ALTER TABLE tournament_matches ADD COLUMN IF NOT EXISTS loser_next_match_id INTEGER",
     "ALTER TABLE tournament_matches ADD COLUMN IF NOT EXISTS loser_next_slot INTEGER",
@@ -122,6 +121,7 @@ TOURNAMENT_TABLES = [
         checked_in_at TIMESTAMPTZ, seed INTEGER, rating INTEGER,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )""",
+    "ALTER TABLE tournament_teams ADD COLUMN IF NOT EXISTS manual_seed INTEGER",  # after CREATE TABLE tournament_teams, so a new database works
     """CREATE TABLE IF NOT EXISTS tournament_team_members (
         team_id INTEGER NOT NULL REFERENCES tournament_teams(id) ON DELETE CASCADE,
         tournament_id INTEGER NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'invited',

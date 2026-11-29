@@ -97,6 +97,7 @@
 <link rel="stylesheet" href="/static/common.css">
 <link rel="stylesheet" href="/static/member.css">
 <script src="/static/common.js"></script>
+<script src="/static/match_room.js"></script>
 <script src="/static/member.js"></script>
 </head>
 <body>
@@ -164,7 +165,8 @@ async function load(){
   st.linked?`<span class="good">✅ AoE4 linked${me.aoe4?' · '+esc(me.aoe4.name):''}</span>`:'<a class="fix" href="/account">🔗 Link your AoE4 account</a>',
   st.in_voice?`<span class="good">🎙️ In voice · ${esc(st.in_voice)}</span>`:(st.require_voice?`<a class="fix" href="${esc(st.invite_url)}" target="_blank" rel="noopener noreferrer">🎙️ Join a voice channel</a>`:'<span>🎙️ Not in voice</span>')].join('');
  let banner='';
- if(st.match)banner=`<div class="match-on"><span style="font-size:26px">🎮</span><div><b>Your ${esc(st.match.queue_type)} match is on!</b><small>Match #${Number(st.match.id)} is being set up in Discord. Head over for the draft, map veto and civ picks.</small></div><a class="btn primary" href="${esc(st.invite_url)}" target="_blank" rel="noopener noreferrer">Open Discord ↗</a></div>`;
+ const watching=new URLSearchParams(location.search).get('match');
+ if(st.match||watching)banner='<div id="qRoom"></div>';
  else if(!st.available)banner='<div class="offline">⏳ Queueing from the website isn\'t switched on yet. Join queues in Discord for now.</div>';
  else if(!st.online)banner='<div class="offline">⚠️ The queue bot is offline right now. Queues will be back shortly; you can\'t join from the website until then.</div>';
  else if(st.my_queue){const q=st.my_queue,need=Math.max(q.size-q.count,0);banner=`<div class="you"><i class="pulse"></i><div><b>You're in the ${esc(q.queue)} queue</b><small>Waiting ${mins(q.joined_at)} · ${need} more player${need===1?'':'s'} needed · You'll be pinged in Discord when it starts</small></div><button class="btn btn-leave" type="button" data-leave ${busy?'disabled':''}>${busy&&busy.action==='leave'?'<span class="spin"></span>Leaving…':'Leave queue'}</button></div>`}
@@ -182,8 +184,9 @@ async function load(){
    <div><span>1</span><b>Join here or in Discord</b>Both work the same. You can only be in one queue at a time.</div>
    <div><span>2</span><b>Wait for it to fill</b>You'll see who's waiting. Players are removed after 30 minutes if the queue doesn't fill.</div>
    <div><span>3</span><b>The bot pings you</b>When the queue is full, everyone is pinged in Discord and the match thread opens.</div>
-   <div><span>4</span><b>Play in Discord</b>Draft, map veto, civ picks and voice all happen in Discord as usual.</div></div></section>`;
+   <div><span>4</span><b>Play here or in Discord</b>Draft, map veto, civ bans and picks work on this page and in the match thread; voice is in Discord.</div></div></section>`;
  ccMemberQueueBadge(snap,me);
+ if((st.match||watching)&&window.ccMatchRoom)ccMatchRoom.attach($('qRoom'),text=>{flash={ok:true,text};load()});
 }
 async function act(action,queue){
  if(busy)return;busy={action,queue};flash=null;await load();
@@ -196,7 +199,7 @@ async function act(action,queue){
  busy=null;await load();
 }
 document.addEventListener('click',e=>{const j=e.target.closest('[data-join]'),l=e.target.closest('[data-leave]');if(j)act('join',j.dataset.join);else if(l)act('leave',null)});
-(async()=>{me=await ccMemberInit('queue');if(!me)return;try{alerts=await call('GET','/api/me/alerts')}catch(e){alerts=null}await load();timer=setInterval(()=>{if(!busy&&!document.hidden)load()},4000)})();
+(async()=>{me=await ccMemberInit('queue');if(!me)return;try{alerts=await call('GET','/api/me/alerts')}catch(e){alerts=null}await load();timer=setInterval(()=>{if(!busy&&!document.hidden&&!(window.ccMatchRoom&&ccMatchRoom.active()))load()},4000)})();
 
 </script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "2b0d231e55714801ba9356211021134c"}'></script><!-- End Cloudflare Web Analytics -->

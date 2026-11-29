@@ -1096,7 +1096,8 @@ async def matches(limit: int = 100, search: str = ""):
         SELECT m.id, m.queue_type, m.player_ids, m.result, m.created_at, m.finished_at,
                COALESCE((to_jsonb(m)->>'is_tournament')::boolean, FALSE) AS is_tournament
         FROM aoe_matches AS m
-        WHERE ($2 = ''
+        WHERE m.result IS DISTINCT FROM 'cancelled'          -- cancelled games aren't listed (they still count as "no result")
+          AND ($2 = ''
             OR m.id::text ILIKE $3
             OR EXISTS (
                 SELECT 1 FROM discord_member_profiles AS p

@@ -57,6 +57,10 @@
   .mr-chip img{width:18px;height:12px;object-fit:cover;border-radius:2px}
   .mr-chip.ban{text-decoration:line-through;color:#a29e95}
   .mr select{padding:9px 10px;border-radius:8px;border:1px solid #3a3327;background:#0c0c0e;color:var(--white);font:inherit;font-size:13px;min-width:0;max-width:100%;color-scheme:dark}
+  .mr .btn{font-family:inherit;cursor:pointer}
+  .mr .btn.primary{background:var(--gold);border:1px solid var(--gold);color:#211808}
+  .mr .btn.secondary{background:transparent;border:1px solid #4a4335;color:#eee}
+  .mr .btn.secondary:hover:not([disabled]),.mr .btn.secondary:focus-visible{background:#1f1c16;border-color:var(--gold);color:var(--white)}
   .mr .btn.danger{background:#4a1f1b;border:1px solid #8a3a32;color:#ffd8d2}
   .mr .btn.danger:hover:not([disabled]),.mr .btn.danger:focus-visible{background:#5d2722}
   .mr .btn[disabled]{opacity:.45;cursor:not-allowed}

@@ -457,3 +457,26 @@ Set when creating the tournament (old tournaments keep their old behaviour: 1v1 
   ping do), so names chosen by players can't mass-ping.
 - Error reports in #bot-exception-logs have database passwords, tokens and similar secrets removed.
 - Package versions are pinned in `requirements.txt`.
+
+## Queue matches on the website, and Skip Map Ban
+- **The whole queue match on the Queue page** (`static/match_room.js`, shown in place of the old "your match is on" banner):
+  uneven team sizes, the captain coin flip and first/second pick, the player draft (with AoE4World ratings), replacing a
+  captain before the draft starts, confirming or swapping teams, the 1v1 map coin flip, ban order and map bans, Skip Map
+  Ban, civ bans, civ picks with flags, lock-in, start, the result, and cancel. Pending requests (cancel, a reported result,
+  skipping the map ban or the civ bans) show who asked, with Agree / Withdraw.
+- **Same rules as Discord:** every step goes to the bot through `aoe_match_actions`; the bot runs the same checks and the same
+  code as the thread's buttons (`web_queue_room.py` in the bot for the steps before the civs, `_room_action` for the rest), so
+  the Discord thread updates too and either place can be used at any moment. The bot saves the match state as soon as it
+  has answered, and the page refreshes every 3 seconds (never while a menu is open).
+- **Who sees what** (`queue_room.py`): only the match's players see it; the opponent's bans stay hidden until both sides lock
+  in and the opponent's civs until both teams lock in. A website admin can open `/queue?match=<id>` to watch any queue match
+  and act for AFK captains (team sizes, flip, pick order, draft picks, captains, confirm/swap, skips, lock-in, start); an
+  admin's result or cancel closes the match straight away, like "Set result" on a tournament match.
+- **"Your match is live" bar** on every other page (from `/api/me/notifications`, `live_match`), linking to the Queue page.
+- API: `GET /api/me/match` (admins: `?id=`), `POST /api/me/match/action` with `match_id`, `action` and the step's fields
+  (`choice`, `order`, `player`, `team`, `a`/`b`, `map`, `civs`, `civ`, `big`, `winner`). Players are sent as public IDs.
+- **Skip Map Ban (bot, 1v1 queue only):** a ⏭️ button on the map coin flip, the ban-order choice and the map-ban screen. One player
+  proposes, the other presses it too to agree (the proposer presses again to withdraw); a mod skips alone. A random map is
+  drawn from the maps still in the pool and the match goes to civ bans. Tournament vetoes can't be skipped.
+- The bot now also saves who won the draft coin flip (`draft_flip_winner`), so the website can show the pick-order choice.
+- Voice channels, DMs and the thread messages themselves stay in Discord.

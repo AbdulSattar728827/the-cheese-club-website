@@ -16,6 +16,7 @@ from typing import Optional
 import asyncpg
 import httpx
 import security
+import queue_room
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, JSONResponse
@@ -2498,7 +2499,12 @@ async def api_notifications(request: Request, limit: int = 20):
     browser = await fetchval("""
         SELECT enabled AND via_browser FROM member_alert_settings WHERE user_id=$1
     """, user["uid"], default=False)
-    return {"items": [dict(r) for r in rows], "unread": unread, "browser_popups": bool(browser)}
+    live = await fetch("""SELECT id, to_jsonb(a)->'active_state'->>'queue_type' AS queue_type FROM aoe_matches a
+                          WHERE result='pending' AND (to_jsonb(a)->'active_state'->'all_player_ids') ? $1
+                            AND NOT COALESCE((to_jsonb(a)->'active_state'->>'is_tournament')::boolean, FALSE)
+                            AND created_at > NOW() - INTERVAL '6 hours' ORDER BY id DESC LIMIT 1""", user["uid"])
+    return {"items": [dict(r) for r in rows], "unread": unread, "browser_popups": bool(browser),
+            "live_match": {"id": live[0]["id"], "queue_type": live[0]["queue_type"]} if live else None}
 
 
 @app.post("/api/me/notifications/read")
@@ -4596,6 +4602,88 @@ async def api_room(request: Request, tid: int):
                 raise HTTPException(status_code=400, detail="Say which team's civs to lock in.")
             payload["team"] = team
     return await _queue_match_action(uid, aoe_id, action, winner_user, payload)
+
+
+# ---------------------------------------------------------------------------
+# A running queue match on the website (the Queue page): see queue_room.py for what each player may see.
+# Every step goes to the bot through aoe_match_actions, like the tournament match room.
+# ---------------------------------------------------------------------------
+async def _queue_match_row(uid: str, match_id: Optional[int], admin: bool):
+    if match_id and admin:
+        rows = await fetch("""SELECT id, to_jsonb(a)->'active_state' AS state FROM aoe_matches a
+                              WHERE id=$1 AND result='pending' AND to_jsonb(a)->'active_state' IS NOT NULL""", match_id)
+    else:
+        rows = await fetch("""SELECT id, to_jsonb(a)->'active_state' AS state FROM aoe_matches a
+                              WHERE result='pending' AND to_jsonb(a)->'active_state' IS NOT NULL
+                                AND (to_jsonb(a)->'active_state'->'all_player_ids') ? $1
+                                AND NOT COALESCE((to_jsonb(a)->'active_state'->>'is_tournament')::boolean, FALSE)
+                                AND ($2::bigint IS NULL OR id=$2)
+                              ORDER BY id DESC LIMIT 1""", uid, match_id)
+    if not rows:
+        return None, None
+    state = _json_obj(rows[0]["state"])
+    if not isinstance(state, dict) or state.get("is_tournament"):
+        return None, None
+    state.setdefault("match_id", rows[0]["id"])
+    return rows[0]["id"], state
+
+
+@app.get("/api/me/match")
+async def api_my_match(request: Request, id: Optional[int] = None):
+    """Your running queue match, as you may see it (admins may pass ?id= to watch and help any queue match)."""
+    user = require_login(request)
+    uid, admin = user["uid"], is_admin(user)
+    mid, state = await _queue_match_row(uid, id, admin)
+    if not state:
+        return {"match": None}
+    names = await people([str(x) for x in state.get("all_player_ids") or []])
+    guild = await club_guild_id()
+    thread = f"https://discord.com/channels/{guild}/{state['thread_id']}" if guild and state.get("thread_id") else None
+    view = queue_room.queue_room_view(state, uid, names, admin, _room_view, to_public_id, thread)
+    return {"match": view, "civs": [c for c in CIV_NAMES if c != "Random"] + ["Random"] if view else []}
+
+
+@app.post("/api/me/match/action")
+async def api_my_match_action(request: Request):
+    """A step of your queue match (draft, teams, map veto, civs, start, result). The bot checks it with the same
+    rules as the Discord buttons and answers within a few seconds."""
+    user = require_login(request)
+    require_same_site(request)
+    b = await request.json()
+    action, uid, admin = str(b.get("action") or ""), user["uid"], is_admin(user)
+    if action not in queue_room.QUEUE_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unknown action.")
+    try:
+        mid = int(b.get("match_id") or 0)
+    except (TypeError, ValueError):
+        mid = 0
+    mid, state = await _queue_match_row(uid, mid or None, admin)
+    if not state:
+        raise HTTPException(status_code=404, detail="That match isn't running any more.")
+    ids = [str(x) for x in state.get("all_player_ids") or []]
+    playing = uid in ids
+    if not playing and not admin:
+        raise HTTPException(status_code=404, detail="That isn't your match.")
+    payload = {k: b.get(k) for k in ("choice", "order", "map", "civs", "civ", "big", "team") if b.get(k) is not None}
+    for key in queue_room.PLAYER_KEYS:
+        if b.get(key) is not None:
+            did = from_public_id(str(b[key]))
+            if not did or did not in ids:
+                raise HTTPException(status_code=400, detail="That player isn't in this match.")
+            payload[key] = did
+    winner_user = None
+    if action == "victory":
+        slot = int(b.get("winner") or 0)
+        team_ids = [str(x) for x in state.get("team1_ids" if slot == 1 else "team2_ids") or []] if slot in (1, 2) else []
+        if not team_ids:
+            raise HTTPException(status_code=400, detail="Say which team won.")
+        winner_user = team_ids[0]
+    if admin and not playing:
+        payload["as_admin"] = True                       # only ever set here, for a website admin
+        if action in ("victory", "cancel"):              # an admin's result is final, like "Set result" on a tournament match
+            await _close_live_match(uid, mid, winner_user)
+            return {"ok": True, "message": "The match is being closed." if action == "cancel" else "Result recorded."}
+    return await _queue_match_action(uid, mid, action, winner_user, payload)
 
 
 @app.post("/api/tournaments/{tid}/report-game")

@@ -335,10 +335,21 @@ function ccSetupBell(anchor){
 async function ccMarkRead(body){try{await fetch('/api/me/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),credentials:'same-origin'})}catch(e){}}
 function ccSetBadge(bell,n){const badge=bell.querySelector('.bell-badge');badge.textContent=n>9?'9+':String(n);badge.hidden=!n;
   bell.querySelector('.bell-btn').setAttribute('aria-label',n?`Notifications, ${n} unread`:'Notifications')}
+/* "Your match is live" bar on every page except the Queue page (where the match itself is shown). */
+function ccLiveBar(m){
+  let bar=document.getElementById('ccLiveBar');
+  if(!m||location.pathname==='/queue'){if(bar)bar.remove();return}
+  if(!document.getElementById('ccLiveCss')){const st=document.createElement('style');st.id='ccLiveCss';
+    st.textContent='.cc-live{position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:60;display:flex;align-items:center;gap:10px;padding:11px 18px;border-radius:999px;background:var(--gold,#f0b429);color:#17130b;font-weight:800;font-size:13.5px;text-decoration:none;box-shadow:0 8px 28px rgba(0,0,0,.45);max-width:calc(100vw - 24px)}.cc-live:hover,.cc-live:focus-visible{filter:brightness(1.08);outline:2px solid #fff;outline-offset:2px}.cc-live i{width:9px;height:9px;border-radius:50%;background:#17130b;animation:ccLivePulse 1.4s infinite}@keyframes ccLivePulse{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.cc-live i{animation:none}}';
+    document.head.appendChild(st)}
+  if(!bar){bar=document.createElement('a');bar.id='ccLiveBar';bar.className='cc-live';bar.href='/queue';document.body.appendChild(bar)}
+  bar.innerHTML=`<i aria-hidden="true"></i>Your ${ccEsc(String(m.queue_type||'').toUpperCase())} match is live · Open it`;
+}
 async function ccPollBell(bell){
   let d;try{const r=await fetch('/api/me/notifications',{credentials:'same-origin'});if(!r.ok)return;d=await r.json()}catch(e){return}
   ccBellItems=d.items||[];
   ccSetBadge(bell,d.unread);
+  ccLiveBar(d.live_match);
   if(!bell.querySelector('.bell-panel').hidden)ccRenderBell(bell);
   /* Browser pop-ups for new notices (only after the first check, so old ones don't pop up) */
   try{

@@ -379,6 +379,14 @@ async def lifespan(app: FastAPI):
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            # "Your match is ready" DMs from the bot: on unless the member turned them off (the bot creates it too)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS member_dm_settings (
+                    user_id     TEXT PRIMARY KEY,
+                    match_ready BOOLEAN NOT NULL DEFAULT TRUE,
+                    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
             # Queue alerts and the notification bell (the bot creates the same tables)
             await conn.execute("""CREATE TABLE IF NOT EXISTS member_alert_settings (
     user_id           TEXT PRIMARY KEY,
@@ -5591,6 +5599,27 @@ async def api_my_tournaments(request: Request):
         out.append({**base, "place": place, "label": label, "wins": w, "losses": l})
     games.sort(key=lambda g: g["at"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     return {"summary": s, "tournaments": out, "upcoming": upcoming, "games": games[:30]}
+
+
+@app.get("/api/me/dm-settings")
+async def api_dm_settings(request: Request):
+    user = require_login(request)
+    on = await fetchval("SELECT match_ready FROM member_dm_settings WHERE user_id=$1", user["uid"], default=None)
+    return {"match_ready": True if on is None else bool(on)}
+
+
+@app.post("/api/me/dm-settings")
+async def api_set_dm_settings(request: Request):
+    """Turn the bot's "Your match is ready" DM on or off for this member."""
+    user = require_login(request)
+    require_same_site(request)
+    body = await request.json()
+    on = bool(body.get("match_ready"))
+    await fetch("""
+        INSERT INTO member_dm_settings (user_id, match_ready, updated_at) VALUES ($1, $2, NOW())
+        ON CONFLICT (user_id) DO UPDATE SET match_ready=$2, updated_at=NOW()
+    """, user["uid"], on)
+    return {"ok": True, "match_ready": on}
 
 
 @app.post("/api/me/privacy")

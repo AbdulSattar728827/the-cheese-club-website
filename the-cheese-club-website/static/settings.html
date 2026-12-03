@@ -176,6 +176,10 @@ function render(){
  $('memberMain').innerHTML=`
  <div class="m-head"><div><h1>Settings</h1><p>Choose how we let you know about matches, and what others see.</p></div></div>
  ${alertsHtml()}
+ <section class="panel m-panel"><div class="panel-head"><h3>Discord messages</h3></div><div class="m-body">
+  <div class="switch-row"><div><b>Message me when my queue match is ready</b></div><button class="switch" id="dmReady" type="button" role="switch" aria-checked="${dms.match_ready}" aria-label="Message me when my queue match is ready"></button></div>
+  <p class="acct-note" id="dmNote">${dms.match_ready?"When your queue pops, the bot sends you one private message with links to the match thread and this website.":"Off: you're only pinged in the match thread when your queue pops."}</p>
+ </div></section>
  <section class="panel m-panel"><div class="panel-head"><h3>Privacy</h3></div><div class="m-body">
   <div class="switch-row"><div><b>Hide my profile from the website</b></div><button class="switch" id="hideSwitch" type="button" role="switch" aria-checked="${me.hidden}" aria-label="Hide my profile from the website"></button></div>
   <p class="acct-note" id="hideNote">${me.hidden?"Your profile is hidden. You don't appear on leaderboards, member lists, player pages or highlights. Matches you played still count, shown as \"Hidden player\". Your Dashboard and Stats still work for you.":"When hidden, you won't appear on leaderboards, member lists, player pages or highlights. Matches you played still count, shown as \"Hidden player\". Your Dashboard and Stats keep working for you."}</p>
@@ -215,10 +219,14 @@ function wire(){
   catch(err){alMsg={ok:false,text:err.message}}
   render()});
  $('unmute')?.addEventListener('click',async()=>{await call('POST','/api/me/alerts/unmute');al=await call('GET','/api/me/alerts');render()});
+ $('dmReady').addEventListener('click',async e=>{const sw=e.currentTarget,want=sw.getAttribute('aria-checked')!=='true';sw.disabled=true;
+  try{dms=await call('POST','/api/me/dm-settings',{match_ready:want});render()}catch(err){sw.disabled=false;$('dmNote').textContent=err.message}});
  $('hideSwitch').addEventListener('click',async e=>{const sw=e.currentTarget,want=sw.getAttribute('aria-checked')!=='true';sw.disabled=true;
   try{await call('POST','/api/me/privacy',{hidden:want});me.hidden=want;await ccMemberInit('settings');render()}catch(err){sw.disabled=false;$('hideNote').textContent=err.message}});
 }
+let dms={match_ready:true};
 (async()=>{me=await ccMemberInit('settings');if(!me)return;try{al=await call('GET','/api/me/alerts')}catch(e){al=null}
+ try{dms=await call('GET','/api/me/dm-settings')}catch(e){}
  if(!al){$('memberMain').innerHTML='<div class="m-empty">Settings could not be loaded. Refresh to try again.</div>';return}render()})();
 
 </script>

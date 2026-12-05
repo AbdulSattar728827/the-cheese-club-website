@@ -139,6 +139,7 @@
 .btn{font-family:inherit;cursor:pointer}
 button.btn.secondary{background:transparent;color:var(--white)}
 .t-msg{padding:11px 14px;border-radius:10px;font-size:12.5px;margin:0 0 14px}
+.lockwhy{display:block;color:#c9a46a!important;font-size:11.5px;margin-top:4px}
 .t-msg.ok{border:1px solid #285a40;background:#13241b;color:#cfe9d9}.t-msg.err{border:1px solid #6a3329;background:#3a201c;color:#f3b4a6}
 .t-empty{padding:40px 20px;text-align:center;color:#9d998f;font-size:13px;line-height:1.7;border:1px dashed #3a3327;border-radius:14px}
 .civs{padding:5px 10px 7px;font-size:10.5px;color:#8f8b82;border-top:1px solid #ffffff08;line-height:1.5}
@@ -352,6 +353,7 @@ const fmtIcon=t=>isRT(t)?'🎲':isTeam(t)?'👥':isFFA(t)?'🏁':'⚔️';
 const pad=n=>String(n).padStart(2,'0');
 function defaultStart(){const d=new Date();d.setDate(d.getDate()+((6-d.getDay()+7)%7||7));d.setHours(20,0,0,0);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T20:00`}
 let MAPS=[];
+const EDIT_ID=(location.pathname.match(/^\/tournament\/(\d+)\/edit\/?$/)||[])[1]||null;   // /tournament/12/edit: edit mode
 const FMT=()=>document.querySelector('input[name=fmt]:checked').value;
 const MAXOPTS={single:[4,8,16,32],teamcup:[2,4,8,16,32],ffa:[2,3,4,5,6,7,8],get random3v3(){const g=2*+document.getElementById('tSize').value;return [1,2,3,4,5,6,8].map(k=>k*g).concat([20,30,36,48]).filter((v,i,a)=>v>=g&&a.indexOf(v)===i).sort((a,b)=>a-b)}};
 function fillMax(){const f=FMT(),cur=+$('tMax').value,opts=MAXOPTS[f],def={single:8,teamcup:8,random3v3:24,ffa:8}[f];
@@ -391,9 +393,61 @@ function roundMaps(){const n=FMT()==='ffa'?+$('tRoundsF').value:+$('tRounds').va
 function toggle(){const f=FMT();
  document.querySelectorAll('[data-for]').forEach(e=>e.hidden=!e.dataset.for.split(' ').includes(f));
  fillMax();roundMaps();schedRender();ruleUi();hint6()}
+// ── Edit mode: the same form, filled in from the tournament; fields that can't change now are greyed out ──
+const LOCK_FIELDS={always:['tName','tDesc','tPrize','tRules'],
+ rules:['tMapMode','tMapBans','tCivBans','tCivUnique','rCivBans','rCivUnique','tNoShow','.gmap','.rmap','.pmap'],
+ start:['tStart','tCheck'],schedule:['tRoundStart','.btime','.rtime'],
+ prestart:['tMax','tMinR','tMaxR','tBo1','tBo2','tBo3','tSeeding','tThird','tRounds','tPw','tPb','tPts','tRoundsF','tUnique','tBans','bSched','tSched'],
+ format:['input[name=fmt]','tSize']};
+let LOCKS=null;
+const toLocal=iso=>{const d=new Date(iso);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`};
+function setVal(id,v){const el=$(id);if(!el||v==null)return;v=String(v);
+ if(el.tagName==='SELECT'&&![...el.options].some(o=>o.value===v)){const o=document.createElement('option');o.value=v;o.textContent=v;el.appendChild(o)}
+ el.value=v}
+function lockEls(sel){return sel.startsWith('.')||sel.includes('[')?[...document.querySelectorAll(sel)]:[$(sel)].filter(Boolean)}
+function applyLocks(){if(!LOCKS)return;
+ for(const [g,sels] of Object.entries(LOCK_FIELDS)){const why=LOCKS[g];
+  sels.forEach(sel=>lockEls(sel).forEach(el=>{el.disabled=!!why;el.title=why||'';
+   const box=el.closest('.tform > div')||el.closest('div');if(box&&why&&!box.querySelector(':scope > .lockwhy')&&!sel.startsWith('.')&&!sel.includes('[')){const n=document.createElement('small');n.className='lockwhy';n.textContent='🔒 '+why;box.appendChild(n)}
+   if(box&&!why)box.querySelectorAll(':scope > .lockwhy').forEach(n=>n.remove())}))}}
+function editDone(r){const w=(r.warnings||[]).map(x=>`<div class="t-msg">⚠️ ${esc(x)}</div>`).join('');
+ $('fmsg').innerHTML=`<div class="t-msg ok">✅ ${esc(r.message||'Saved.')}</div>${w}<p style="margin:10px 0 0"><a href="/tournament/${EDIT_ID}" style="color:var(--gold);font-weight:700">← Back to the tournament</a></p>`;
+ $('fmsg').scrollIntoView();editLoad(true)}
+async function editLoad(again){
+ let d;try{d=await call('GET',`/api/tournaments/${EDIT_ID}/edit`)}catch(e){$('formBox').innerHTML=`<div class="t-empty">${esc(e.message)}</div>`;return}
+ const T=d.tournament;LOCKS=d.locks;
+ if(again){applyLocks();return}
+ document.title=`Edit ${T.name} — The Cheese Club`;
+ const top=document.querySelector('.t-top h1');if(top)top.textContent='Edit tournament';
+ const sub=document.querySelector('.t-top p');if(sub)sub.innerHTML=`<a href="/tournament/${T.id}" style="color:var(--gold);font-weight:700">${esc(T.name)}</a> · ${esc(STATUS[T.status]||T.status)}. Greyed-out settings can't change at this stage. Players are told about important changes.`;
+ const sb=document.querySelector('#tf button[type=submit]');if(sb)sb.textContent='Save changes';
+ const r=document.querySelector(`input[name=fmt][value="${T.format||'single'}"]`);if(r)r.checked=true;
+ if(T.format==='teamcup'||T.format==='random3v3')setVal('tSize',T.team_size);
+ toggle();
+ setVal('tMax',T.max_players);hint6();
+ $('tName').value=T.name||'';$('tDesc').value=T.description||'';$('tPrize').value=T.prizes||'';$('tRules').value=T.rules||'';
+ $('tStart').value=toLocal(T.starts_at);setVal('tCheck',T.checkin_minutes);
+ setVal('tBo1',T.bo_default);setVal('tBo2',T.bo_semi);setVal('tBo3',T.bo_final);
+ setVal('tRoundStart',T.round_start||'auto');
+ $('tMinR').value=T.min_rating??'';$('tMaxR').value=T.max_rating??'';
+ const pool=new Set(T.map_pool||[]);document.querySelectorAll('.pmap').forEach(x=>x.checked=pool.has(x.value));
+ const times=(T.round_times||[]);
+ if(T.format==='single'||T.format==='teamcup'){
+  ruleUi();setVal('tMapMode',T.map_mode||(T.format==='teamcup'?'ban':'veto'));setVal('tMapBans',T.map_bans);
+  setVal('tCivBans',T.civ_bans);setVal('tCivUnique',T.civ_unique||'off');setVal('tSeeding',T.seeding||'rating');
+  setVal('tNoShow',T.noshow_minutes||0);$('tThird').checked=!!T.third_place;ruleUi();
+  document.querySelectorAll('.gmap').forEach((x,i)=>{if((T.game_maps||[])[i])x.value=T.game_maps[i]});
+  if(times.length){$('bSched').checked=true;bSchedRender();document.querySelectorAll('.btime').forEach((x,i)=>{if(times[i])x.value=toLocal(times[i])})}}
+ if(T.format==='random3v3'){
+  setVal('tRounds',T.rounds);setVal('tPw',T.points_win);setVal('tPb',T.points_bye);setVal('rCivBans',T.civ_bans??2);setVal('rCivUnique',T.civ_unique||'off');
+  roundMaps();if(times.length>1){$('tSched').checked=true;schedRender();document.querySelectorAll('.rtime').forEach((x,i)=>{if(times[i+1])x.value=toLocal(times[i+1])})}}
+ if(T.format==='ffa'){setVal('tRoundsF',T.rounds);roundMaps();$('tUnique').checked=!!T.ffa_unique_civs;$('tBans').checked=!!T.ffa_civ_bans;$('tPts').value=(T.ffa_points||[]).join(',')}
+ document.querySelectorAll('.rmap').forEach((x,i)=>{if((T.round_maps||[])[i])x.value=T.round_maps[i]});
+ applyLocks();
+ new MutationObserver(()=>applyLocks()).observe($('tf'),{childList:true,subtree:true})}
 (async()=>{
  let d;try{d=await call('GET','/api/tournaments')}catch(e){d={is_admin:false}}
- if(!d.is_admin){$('formBox').innerHTML='<div class="t-empty">Only Cheese Club admins can create tournaments. <a href="/tournament" style="color:var(--gold);font-weight:700">See tournaments</a></div>';return}
+ if(!d.is_admin){$('formBox').innerHTML='<div class="t-empty">Only Cheese Club admins can '+(EDIT_ID?'edit':'create')+' tournaments. <a href="/tournament" style="color:var(--gold);font-weight:700">See tournaments</a></div>';return}
  try{MAPS=(await call('GET','/api/tournaments/config/maps')).maps}catch(e){MAPS=[]}
  $('formBox').innerHTML=`<section class="panel"><div id="fmsg" style="padding:16px 22px 0"></div><form class="tform" id="tf">
   <div class="full"><label>Format</label><div class="fmt-pick">
@@ -448,13 +502,15 @@ function toggle(){const f=FMT();
  toggle();
  document.querySelectorAll('input[name=fmt]').forEach(r=>r.addEventListener('change',toggle));
  $('tMax').addEventListener('change',hint6);$('tSize').addEventListener('change',()=>{if(FMT()==='random3v3'){fillMax();hint6()}});$('tRounds').addEventListener('change',()=>{roundMaps();schedRender()});$('tSched').addEventListener('change',schedRender);['tMapMode','tBo1','tBo2','tBo3'].forEach(id=>$(id).addEventListener('change',ruleUi));$('bSched').addEventListener('change',bSchedRender);$('tMax').addEventListener('change',bSchedRender);$('tStart').addEventListener('change',()=>{if($('tSched').checked){document.querySelectorAll('.rtime').forEach(x=>x.value='');schedRender()}if($('bSched').checked){document.querySelectorAll('.btime').forEach(x=>x.value='');bSchedRender()}});$('tRoundsF').addEventListener('change',roundMaps);
+ if(EDIT_ID)await editLoad();
  $('tf').addEventListener('submit',async e=>{e.preventDefault();const btn=e.submitter;btn.disabled=true;const f=FMT();
   const rtimes=(f==='random3v3'&&$('tSched').checked)?[new Date($('tStart').value).toISOString(),...[...document.querySelectorAll('.rtime')].map(x=>new Date(x.value).toISOString())]:((f==='single'||f==='teamcup')&&$('bSched').checked)?[...document.querySelectorAll('.btime')].map(x=>new Date(x.value).toISOString()):[];
-  try{const r=await call('POST','/api/tournaments',{format:f,round_start:$('tRoundStart').value,round_times:rtimes,ffa_unique_civs:$('tUnique').checked,ffa_civ_bans:$('tBans').checked,team_size:+$('tSize').value,min_rating:$('tMinR').value,max_rating:$('tMaxR').value,ffa_points:$('tPts').value,name:$('tName').value,description:$('tDesc').value,starts_at:new Date($('tStart').value).toISOString(),
+  try{const r=await call('POST',EDIT_ID?`/api/tournaments/${EDIT_ID}/edit`:'/api/tournaments',{format:f,round_start:$('tRoundStart').value,round_times:rtimes,ffa_unique_civs:$('tUnique').checked,ffa_civ_bans:$('tBans').checked,team_size:+$('tSize').value,min_rating:$('tMinR').value,max_rating:$('tMaxR').value,ffa_points:$('tPts').value,name:$('tName').value,description:$('tDesc').value,starts_at:new Date($('tStart').value).toISOString(),
    max_players:+$('tMax').value,checkin_minutes:+$('tCheck').value,bo_default:+$('tBo1').value,bo_semi:+$('tBo2').value,bo_final:+$('tBo3').value,
    rounds:f==='ffa'?+$('tRoundsF').value:+$('tRounds').value,points_win:+$('tPw').value,points_bye:+$('tPb').value,round_maps:[...document.querySelectorAll('.rmap')].map(x=>x.value),
    map_pool:[...document.querySelectorAll('.pmap:checked')].map(x=>x.value),prizes:$('tPrize').value,rules:$('tRules').value,
    map_mode:(f==='single'||f==='teamcup')?$('tMapMode').value:undefined,map_bans:$('tMapBans').value,game_maps:[...document.querySelectorAll('.gmap')].map(x=>x.value),civ_bans:(f==='random3v3'?$('rCivBans').value:$('tCivBans').value),civ_unique:(f==='random3v3'?$('rCivUnique').value:$('tCivUnique').value),seeding:$('tSeeding').value,third_place:$('tThird').checked,noshow_minutes:+$('tNoShow').value});
+   if(EDIT_ID){editDone(r);btn.disabled=false;return}
    location.href='/tournament/'+r.id}catch(err){btn.disabled=false;$('fmsg').innerHTML=`<div class="t-msg err">${esc(err.message)}</div>`;$('fmsg').scrollIntoView()}});
 })();
 

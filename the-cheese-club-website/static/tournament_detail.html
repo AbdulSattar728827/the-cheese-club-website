@@ -571,9 +571,10 @@ function rtLockTools(){
 function adminPanel(){
  if(!D.is_admin)return '';const st=D.tournament.status;
  const del='<button class="btn danger" type="button" data-del="1">🗑 Delete tournament</button>';
- if(st==='finished'||st==='cancelled')return `<section class="panel admin"><div class="panel-head"><h3>Admin</h3><small style="color:#f0a090;font-size:11px">Only admins see this</small></div><div class="info-body">${del}<span style="color:#8f8b82;font-size:12px">Removes it everywhere, including the Hall of Fame. Games played in Discord stay in match history.</span></div></section>`;
+ if(st==='finished'||st==='cancelled')return `<section class="panel admin"><div class="panel-head"><h3>Admin</h3><small style="color:#f0a090;font-size:11px">Only admins see this</small></div><div class="info-body"><a class="btn secondary" href="/tournament/${D.tournament.id}/edit">✏️ Edit tournament</a>${del}<span style="color:#8f8b82;font-size:12px">Removes it everywhere, including the Hall of Fame. Games played in Discord stay in match history.</span></div></section>`;
  const removable=isTeam(D.tournament)?D.teams.list.filter(x=>['forming','registered','waitlist','playing'].includes(x.status)).map(x=>({user_id:'T'+x.id,username:x.name})):D.players.filter(p=>p.user_id&&['registered','waitlist','playing'].includes(p.status));
  return `<section class="panel admin"><div class="panel-head"><h3>Admin</h3><small style="color:#f0a090;font-size:11px">Only admins see this</small></div><div class="info-body">
+  <a class="btn secondary" href="/tournament/${D.tournament.id}/edit">✏️ Edit tournament</a>
   ${st==='signup'&&!D.tournament.locked?'<button class="btn secondary" type="button" data-admin="open_checkin">Open check-in now</button>':''}
   ${st!=='live'?`<button class="btn primary" type="button" data-admin="start" data-confirm="${D.tournament.locked?'Start now? Round 1 opens straight away.':'Start now? Players who haven\'t checked in will lose their spot.'}">Start now</button>`:''}
   ${rtLockTools()}

@@ -1,3 +1,4 @@
+from decimal import Decimal
 import os
 import re
 import json
@@ -4264,11 +4265,18 @@ async def _save_bracket_settings(tid: int, fmt: str, b: dict, starts, max_player
                 tid, mode, map_bans, game_maps, civ_bans, civ_unique, seeding, noshow, third, times)
 
 
-@app.post("/api/tournaments")
-async def api_create_tournament(request: Request):
-    user = require_admin(request)
-    require_same_site(request)
-    b = await request.json()
+# ── Tournament settings: one reading of the create / edit form ───────────────────────────────────────────────────────
+# Every column the create form sets, worked out exactly as creating a tournament always has. Columns a format doesn't
+# use get the table's default, so switching format (before anyone signs up) leaves nothing behind. Raises a 400.
+T_SETTING_COLS = ("name", "description", "max_players", "starts_at", "checkin_minutes", "bo_default", "bo_semi",
+                  "bo_final", "rules", "prizes", "format", "mode", "rounds", "points_win", "points_bye", "round_maps",
+                  "map_pool", "round_times", "civ_bans", "civ_unique", "map_mode", "map_bans", "game_maps", "seeding",
+                  "noshow_minutes", "third_place", "team_size", "min_rating", "max_rating", "ffa_points",
+                  "ffa_unique_civs", "ffa_civ_bans", "round_start")
+
+
+def _tournament_settings(b: dict, keep_start=None) -> dict:
+    """keep_start: the current start (editing). An unchanged start is kept even if it is now less than 5 min away."""
     name = security.clean_text(b.get("name"), 80)
     if len(name) < 3:
         raise HTTPException(status_code=400, detail="Give the tournament a name.")
@@ -4277,8 +4285,11 @@ async def api_create_tournament(request: Request):
     except ValueError:
         raise HTTPException(status_code=400, detail="Pick a start date and time.")
     starts = _aware(starts)
-    if starts < datetime.now(timezone.utc) + timedelta(minutes=5):
+    if keep_start is not None and abs((starts - keep_start).total_seconds()) < 60:
+        starts = keep_start
+    elif starts < datetime.now(timezone.utc) + timedelta(minutes=5):
         raise HTTPException(status_code=400, detail="The start time must be in the future.")
+
     def num(k, lo, hi, d):
         try:
             return max(lo, min(hi, int(b.get(k, d))))
@@ -4290,6 +4301,7 @@ async def api_create_tournament(request: Request):
         raise HTTPException(status_code=400, detail="An FFA lobby holds 2 to 8 players.")
     if fmt == "random3v3" and num("max_players", 2, 64, 8) < 2 * num("team_size", 2, 4, 3):
         raise HTTPException(status_code=400, detail="All Random needs room for at least two full teams.")
+
     def pts(k, lo, hi, d):
         try:
             v = float(b.get(k, d))
@@ -4299,40 +4311,67 @@ async def api_create_tournament(request: Request):
     rounds = num("rounds", 1, 10, 5)
     round_maps = [m if m in DEFAULT_MAPS else "random" for m in (b.get("round_maps") or [])][:rounds]
     pool = [m for m in (b.get("map_pool") or []) if m in DEFAULT_MAPS] or list(DEFAULT_MAPS)
-    round_times = []
+    max_players = num("max_players", 2, 64, 8)
+    c = {"name": name, "description": str(b.get("description") or "")[:600], "max_players": max_players,
+         "starts_at": starts, "checkin_minutes": num("checkin_minutes", 10, 120, 30),
+         "bo_default": bo("bo_default", 1), "bo_semi": bo("bo_semi", 3), "bo_final": bo("bo_final", 5),
+         "rules": str(b.get("rules") or "")[:3000], "prizes": str(b.get("prizes") or "")[:500],
+         "format": fmt,
+         "mode": {"random3v3": "3v3", "ffa": "FFA"}.get(fmt, f"{num('team_size', 2, 4, 2)}v{num('team_size', 2, 4, 2)}" if fmt == "teamcup" else "1v1"),
+         "rounds": num("rounds", 1, 5, 1) if fmt == "ffa" else rounds,
+         "points_win": pts("points_win", 0.5, 5, 1.0), "points_bye": pts("points_bye", 0, 2, 0.5),
+         "round_maps": round_maps, "map_pool": pool,
+         # the table's defaults, replaced below for the formats that use them
+         "round_times": [], "civ_bans": None, "civ_unique": "off", "map_mode": None, "map_bans": 1, "game_maps": [],
+         "seeding": "rating", "noshow_minutes": 0, "third_place": False, "team_size": 1,
+         "ffa_points": [8, 6, 4, 3, 2, 1, 0, 0], "ffa_unique_civs": False, "ffa_civ_bans": False}
     if fmt == "random3v3" and b.get("round_times"):
         try:
-            round_times = [datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in b["round_times"]][:rounds]
+            rt = [datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in b["round_times"]][:rounds]
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="One of the round times isn't a valid date.")
-        if len(round_times) != rounds:
+        if len(rt) != rounds:
             raise HTTPException(status_code=400, detail=f"Give a date and time for each of the {rounds} rounds.")
-        round_times[0] = starts                          # round 1 starts when the tournament does
-        if any(round_times[i] <= round_times[i - 1] for i in range(1, len(round_times))):
+        rt[0] = starts                                   # round 1 starts when the tournament does
+        if any(rt[i] <= rt[i - 1] for i in range(1, len(rt))):
             raise HTTPException(status_code=400, detail="Each round has to start after the one before it.")
-    tid = await fetchval("""
-        INSERT INTO tournaments (guild_id, name, description, max_players, starts_at, checkin_minutes,
-                                 bo_default, bo_semi, bo_final, rules, prizes, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id
-    """, await club_guild_id(), name, str(b.get("description") or "")[:600], num("max_players", 2, 64, 8), starts,
-        num("checkin_minutes", 10, 120, 30), bo("bo_default", 1), bo("bo_semi", 3), bo("bo_final", 5),
-        str(b.get("rules") or "")[:3000], str(b.get("prizes") or "")[:500], user["uid"])
-    await fetch("""
-        UPDATE tournaments SET format=$2, mode=$3, rounds=$4, points_win=$5, points_bye=$6, round_maps=$7, map_pool=$8 WHERE id=$1
-    """, tid, fmt, {"random3v3": "3v3", "ffa": "FFA"}.get(fmt, f"{num('team_size', 2, 4, 2)}v{num('team_size', 2, 4, 2)}" if fmt == "teamcup" else "1v1"),
-        num("rounds", 1, 5, 1) if fmt == "ffa" else rounds, pts("points_win", 0.5, 5, 1.0),
-        pts("points_bye", 0, 2, 0.5), round_maps, pool)
-    if round_times:
-        await fetch("UPDATE tournaments SET round_times=$2 WHERE id=$1", tid, round_times)
+        c["round_times"] = rt
     if fmt == "random3v3":
-        await fetch("UPDATE tournaments SET civ_bans=$2, civ_unique=$3 WHERE id=$1", tid, _clean_int(b.get("civ_bans"), 0, 3, 2),
-                    b.get("civ_unique") if b.get("civ_unique") in ("off", "won", "all") else "off")
-    if fmt not in ("random3v3", "ffa"):
-        await _save_bracket_settings(tid, fmt, b, starts, num("max_players", 2, 64, 8), pool,
-                                     max(bo("bo_default", 1), bo("bo_semi", 3), bo("bo_final", 5)))
+        c["civ_bans"] = _clean_int(b.get("civ_bans"), 0, 3, 2)
+        c["civ_unique"] = b.get("civ_unique") if b.get("civ_unique") in ("off", "won", "all") else "off"
+    if fmt not in ("random3v3", "ffa"):                  # 1v1 Cup / Team Cup rules (as _save_bracket_settings)
+        team = fmt == "teamcup"
+        games = max(bo("bo_default", 1), bo("bo_semi", 3), bo("bo_final", 5))
+        mode = str(b.get("map_mode") or ("ban" if team else "veto"))
+        if mode not in (("free", "veto", "ban", "fixed", "random") if team else ("veto", "ban", "fixed", "random")):
+            raise HTTPException(status_code=400, detail="Pick how the maps are chosen.")
+        map_bans = _clean_int(b.get("map_bans"), 0, 3, 1)
+        if mode == "veto" and len(pool) < 2:
+            raise HTTPException(status_code=400, detail="Put at least 2 maps in the map pool.")
+        if mode == "ban" and len(pool) < 2 * map_bans + 1:
+            raise HTTPException(status_code=400, detail=f"Each captain bans {map_bans} map(s), so the map pool needs at least {2 * map_bans + 1} maps.")
+        game_maps = [m if m in DEFAULT_MAPS else "random" for m in (b.get("game_maps") or [])][:7]
+        cap = max(1, (max_players - 1).bit_length())
+        times = []
+        if b.get("round_times"):
+            try:
+                times = [datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in b["round_times"]]
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="One of the round times isn't a valid date.")
+            if len(times) != cap:
+                raise HTTPException(status_code=400, detail=f"Give a time for each of the {cap} rounds.")
+            if times[0] < starts or any(times[i] <= times[i - 1] for i in range(1, cap)):
+                raise HTTPException(status_code=400, detail="Each round has to start after the one before it, and the first not before the tournament.")
+        c.update(map_mode=mode, map_bans=map_bans, game_maps=(game_maps + ["random"] * games)[:games],
+                 civ_bans=_clean_int(b.get("civ_bans"), 0, 3 if team else 1, 2 if team else 1),
+                 civ_unique=b.get("civ_unique") if b.get("civ_unique") in ("off", "won", "all") else "off",
+                 seeding=b.get("seeding") if b.get("seeding") in ("rating", "random", "manual") else "rating",
+                 noshow_minutes=_clean_int(b.get("noshow_minutes"), 0, 120, 0),
+                 third_place=bool(b.get("third_place")) and max_players >= 4, round_times=times)
     if fmt in ("teamcup", "random3v3"):
         size = num("team_size", 2, 4, 3 if fmt == "random3v3" else 2)
-        await fetch("UPDATE tournaments SET team_size=$2, mode=$3 WHERE id=$1", tid, size, f"{size}v{size}")
+        c.update(team_size=size, mode=f"{size}v{size}")
+
     def rating_or_none(k):
         try:
             v = int(b.get(k)) if str(b.get(k) or "").strip() else None
@@ -4342,17 +4381,238 @@ async def api_create_tournament(request: Request):
     lo, hi = rating_or_none("min_rating"), rating_or_none("max_rating")
     if lo is not None and hi is not None and lo > hi:
         lo, hi = hi, lo
-    await fetch("UPDATE tournaments SET min_rating=$2, max_rating=$3 WHERE id=$1", tid, lo, hi)
+    c.update(min_rating=lo, max_rating=hi)
     if fmt == "ffa":
         try:
             table = [max(0, min(100, int(x))) for x in str(b.get("ffa_points") or "8,6,4,3,2,1,0,0").replace(" ", "").split(",") if x != ""][:8]
         except ValueError:
             table = [8, 6, 4, 3, 2, 1, 0, 0]
-        await fetch("UPDATE tournaments SET ffa_points=$2, ffa_unique_civs=$3, ffa_civ_bans=$4 WHERE id=$1",
-                    tid, (table + [0] * 8)[:8], bool(b.get("ffa_unique_civs")), bool(b.get("ffa_civ_bans")))
-    await fetch("UPDATE tournaments SET round_start=$2 WHERE id=$1", tid, b.get("round_start") if b.get("round_start") in ("auto", "manual") else "auto")
+        c.update(ffa_points=(table + [0] * 8)[:8], ffa_unique_civs=bool(b.get("ffa_unique_civs")),
+                 ffa_civ_bans=bool(b.get("ffa_civ_bans")))
+    c["round_start"] = b.get("round_start") if b.get("round_start") in ("auto", "manual") else "auto"
+    return c
+
+
+async def _save_tournament_settings(tid: int, c: dict, cols=None):
+    """Write settings from _tournament_settings() (all of them, or just `cols`)."""
+    cols = [k for k in (T_SETTING_COLS if cols is None else cols) if k in c]
+    if not cols:
+        return
+    sets = ", ".join(f"{k}=${i}" + ("::timestamptz[]" if k == "round_times" else "") for i, k in enumerate(cols, 2))
+    await fetch(f"UPDATE tournaments SET {sets} WHERE id=$1", tid, *[c[k] for k in cols])
+
+
+@app.post("/api/tournaments")
+async def api_create_tournament(request: Request):
+    user = require_admin(request)
+    require_same_site(request)
+    b = await request.json()
+    c = _tournament_settings(b)                          # everything checked before anything is saved
+    tid = await fetchval("""
+        INSERT INTO tournaments (guild_id, name, description, max_players, starts_at, checkin_minutes,
+                                 bo_default, bo_semi, bo_final, rules, prizes, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id
+    """, await club_guild_id(), c["name"], c["description"], c["max_players"], c["starts_at"], c["checkin_minutes"],
+        c["bo_default"], c["bo_semi"], c["bo_final"], c["rules"], c["prizes"], user["uid"])
+    await _save_tournament_settings(tid, c)
     await _log_admin(tid, user["uid"], "create", {k: v for k, v in b.items()})
     return {"id": tid}
+
+
+# ── Editing a tournament (✏️ Edit on the tournament page → the create form, filled in) ───────────────────────────────
+# What can change when (the server decides; the form greys out the same fields):
+#   always                         name, description, rules, prizes
+#   until it's over                map pool / map mode / map bans / game & round maps, civ bans, unique civs,
+#                                  no-show forfeit (they apply to games that haven't started yet), and the schedule:
+#                                  round times of rounds that haven't opened, how rounds start (_save_schedule's rules)
+#   until check-in opens           start time, how long before the start check-in opens
+#   until it starts / teams drawn  max players, rating limits, best-of, seeding, 3rd-place match, rounds, points,
+#                                  FFA points table, FFA unique civs / civ bans
+#   while nobody has signed up     format, team size
+T_EDIT_LABELS = {"name": "Name", "description": "Description", "rules": "Rules", "prizes": "Prizes",
+                 "map_pool": "Map pool", "map_mode": "Map choice", "map_bans": "Map bans", "game_maps": "Game maps",
+                 "round_maps": "Round maps", "civ_bans": "Civ bans", "civ_unique": "Unique civs",
+                 "noshow_minutes": "No-show forfeit", "starts_at": "Start time", "round_times": "Round times",
+                 "round_start": "How rounds start", "checkin_minutes": "Check-in time", "max_players": "Max players",
+                 "min_rating": "Minimum rating", "max_rating": "Maximum rating", "bo_default": "Best of (early rounds)",
+                 "bo_semi": "Best of (semifinals)", "bo_final": "Best of (final)", "seeding": "Seeding",
+                 "third_place": "Third-place match", "rounds": "Rounds", "points_win": "Points for a win",
+                 "points_bye": "Points for a sit-out", "ffa_points": "FFA points", "ffa_unique_civs": "FFA unique civs",
+                 "ffa_civ_bans": "FFA civ bans", "format": "Format", "team_size": "Team size", "mode": "Team size"}
+T_EDIT_ALWAYS = {"name", "description", "rules", "prizes"}
+T_EDIT_RULES = {"map_pool", "map_mode", "map_bans", "game_maps", "round_maps", "civ_bans", "civ_unique", "noshow_minutes"}
+T_EDIT_SCHEDULE = {"starts_at", "round_times", "round_start"}
+T_EDIT_PRESTART = {"max_players", "min_rating", "max_rating", "bo_default", "bo_semi", "bo_final", "seeding",
+                   "third_place", "rounds", "points_win", "points_bye", "ffa_points", "ffa_unique_civs", "ffa_civ_bans"}
+T_EDIT_FORMAT = {"format", "team_size", "mode"}
+
+
+def _t_same(a, b) -> bool:
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        a, b = list(a or []), list(b or [])
+        return len(a) == len(b) and all(_t_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, datetime) and isinstance(b, datetime):
+        return abs((_aware(a) - _aware(b)).total_seconds()) < 60
+    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return float(a) == float(b)
+    if a in (None, "") and b in (None, ""):
+        return True
+    return a == b
+
+
+async def _t_entrants(t: dict) -> int:
+    """Sign-ups that are still in (players, or teams for a Team Cup), waiting list included."""
+    if is_team_fmt(t):
+        return await fetchval("SELECT COUNT(*) FROM tournament_teams WHERE tournament_id=$1 AND status IN ('forming','registered','waitlist','playing')", t["id"], default=0)
+    return await fetchval("SELECT COUNT(*) FROM tournament_players WHERE tournament_id=$1 AND status IN ('registered','waitlist','playing')", t["id"], default=0)
+
+
+async def _t_edit_locks(t: dict) -> dict:
+    """{group: reason it can't change now, or None}. Groups: always, rules, schedule, start, prestart, format."""
+    st = t["status"]
+    over = st in ("finished", "cancelled")
+    built = st == "live" or bool(t.get("roster_locked_at")) or bool(
+        await fetchval("SELECT EXISTS(SELECT 1 FROM tournament_matches WHERE tournament_id=$1)", t["id"], default=False))
+    entrants = await _t_entrants(t)
+    end = "The tournament is over."
+    return {
+        "always": None,
+        "rules": end if over else None,
+        "schedule": end if over else None,
+        "start": end if over else None if st == "signup" else ("The tournament has started." if st == "live" else
+                                                               "Check-in has opened, so the start time is fixed."),
+        "prestart": end if over else ("The tournament has started." if st == "live" else
+                                      "The teams / bracket are already drawn." if built else None),
+        "format": end if over else ("Only possible before check-in opens." if st != "signup" else
+                                    f"{entrants} {'team' if is_team_fmt(t) else 'player'}{'s have' if entrants != 1 else ' has'} signed up. "
+                                    "The format and team size can only change while nobody has signed up." if entrants else None),
+        "entrants": entrants,
+    }
+
+
+def _t_group(col: str) -> str:
+    if col in T_EDIT_ALWAYS:
+        return "always"
+    if col in T_EDIT_RULES:
+        return "rules"
+    if col in ("starts_at", "checkin_minutes"):
+        return "start"
+    if col in T_EDIT_SCHEDULE:
+        return "schedule"
+    if col in T_EDIT_FORMAT:
+        return "format"
+    return "prestart"
+
+
+@app.get("/api/tournaments/{tid}/edit")
+async def api_tournament_edit_info(request: Request, tid: int):
+    require_admin(request)
+    t = await _tournament_or_404(tid)
+    locks = await _t_edit_locks(t)
+    return {"tournament": _t_public(t), "locks": locks, "groups": {k: _t_group(k) for k in T_SETTING_COLS}}
+
+
+@app.post("/api/tournaments/{tid}/edit")
+async def api_tournament_edit(request: Request, tid: int):
+    admin = require_admin(request)
+    require_same_site(request)
+    b = await request.json()
+    async with _tournament_lock:
+        t = await _tournament_or_404(tid)
+        locks = await _t_edit_locks(t)
+        if locks["format"]:                           # format / team size fixed: read the rest of the form with them
+            b = {**b, "format": t.get("format") or "single", "team_size": t.get("team_size")}
+        c = _tournament_settings(b, keep_start=t["starts_at"])
+        differs = [k for k in T_SETTING_COLS if not (_t_same(sorted(c[k]), sorted(t.get(k) or [])) if k == "map_pool"
+                                                     else _t_same(c[k], t.get(k)))]          # pool: order doesn't matter
+        # Settings that are locked at this stage keep their current value (the form greys them out; anything sent for
+        # them anyway, or an older tournament whose stored value reads slightly differently, is left alone).
+        changed = [k for k in differs if not locks[_t_group(k)]]
+        if not changed:
+            return {"message": "Nothing changed.", "changed": [], "warnings": []}
+        if "max_players" in changed and not is_team_fmt(t):
+            taken = await fetchval("SELECT COUNT(*) FROM tournament_players WHERE tournament_id=$1 AND status='registered'", tid, default=0)
+            if c["max_players"] < taken:
+                raise HTTPException(status_code=400, detail=f"{taken} players are already in. Max players can't go below that (they would have to withdraw first).")
+        if "max_players" in changed and is_team_fmt(t):
+            taken = await fetchval("SELECT COUNT(*) FROM tournament_teams WHERE tournament_id=$1 AND status='registered'", tid, default=0)
+            if c["max_players"] < taken:
+                raise HTTPException(status_code=400, detail=f"{taken} teams are already in. Max teams can't go below that.")
+
+        before = {k: t.get(k) for k in changed}
+        sched = [k for k in changed if k in T_EDIT_SCHEDULE]
+        plain = [k for k in changed if k not in T_EDIT_SCHEDULE]
+        await _save_tournament_settings(tid, c, plain)
+        msgs = []
+        if sched:
+            t2 = await _tournament_or_404(tid)
+            old_times = t2.get("round_times") or []
+            try:
+                if not c["round_times"] and old_times and locks["prestart"] is None:
+                    await fetch("UPDATE tournaments SET round_times='{}' WHERE id=$1", tid)   # per-round times turned off
+                    t2 = await _tournament_or_404(tid)
+                start = c["starts_at"] if "starts_at" in changed else t2["starts_at"]
+                msgs.append(await _save_schedule(t2, {"round_start": c["round_start"], "starts_at": start.isoformat(),
+                                                      "times": [x.isoformat() if x else None for x in c["round_times"]]}))
+            except HTTPException:                     # the schedule was refused: undo the rest, so nothing half-saves
+                await _save_tournament_settings(tid, {**before, "round_times": old_times}, plain + ["round_times"])
+                raise
+        t = await _tournament_or_404(tid)
+        await _log_admin(tid, admin["uid"], "edit", {k: [str(before[k]), str(c[k])] for k in changed})
+        try:
+            warnings = await _t_after_edit(t, changed, before, c, admin)
+        except Exception:
+            log.exception("Tournament %s: edit saved, but a follow-up step failed", tid)
+            warnings = ["Saved. (Telling players about it went wrong; the error was logged.)"]
+        labels = list(dict.fromkeys(T_EDIT_LABELS.get(k, k) for k in changed if k != "mode"))
+        msg = "Saved: " + ", ".join(labels) + "."
+        return {"message": " ".join([msg] + [m for m in msgs if m and m != "Schedule saved."]), "changed": changed,
+                "warnings": warnings}
+
+
+async def _t_after_edit(t: dict, changed: list, before: dict, c: dict, admin: dict) -> list:
+    """After a saved edit: the waiting list moves up, rating warnings, the admin log, players told. Returns warnings."""
+    tid, warnings = t["id"], []
+    if "max_players" in changed and not t.get("roster_locked_at"):           # more room: the waiting list moves up
+        if is_team_fmt(t):
+            for _ in range(64):
+                n = await fetchval("SELECT COUNT(*) FROM tournament_teams WHERE tournament_id=$1 AND status='waitlist'", tid, default=0)
+                if not n:
+                    break
+                before_n = n
+                await _promote_waitlist_team(t)
+                if await fetchval("SELECT COUNT(*) FROM tournament_teams WHERE tournament_id=$1 AND status='waitlist'", tid, default=0) == before_n:
+                    break
+        else:
+            taken = await fetchval("SELECT COUNT(*) FROM tournament_players WHERE tournament_id=$1 AND status='registered'", tid, default=0)
+            room = max(0, t["max_players"] - taken)
+            if room:
+                for r in await fetch("SELECT user_id FROM tournament_players WHERE tournament_id=$1 AND status='waitlist' ORDER BY signed_up_at LIMIT $2", tid, room):
+                    await fetch("UPDATE tournament_players SET status='registered' WHERE tournament_id=$1 AND user_id=$2", tid, r["user_id"])
+                    await _tnotify(r["user_id"], "tournament", f"🎉 You're in {t['name']}!", "More spots opened up and you've moved off the waiting list.", tid, f"t{tid}-promoted")
+                if room:
+                    moved = await fetchval("SELECT COUNT(*) FROM tournament_players WHERE tournament_id=$1 AND status='registered'", tid, default=0) - taken
+                    if moved:
+                        warnings.append(f"{moved} player{'s' if moved != 1 else ''} moved up from the waiting list.")
+    if {"min_rating", "max_rating"} & set(changed) and not is_team_fmt(t):
+        outside = []
+        for r in await fetch("SELECT user_id FROM tournament_players WHERE tournament_id=$1 AND status IN ('registered','waitlist')", tid):
+            if await _division_problem(t, r["user_id"]):
+                outside.append(r["user_id"])
+        if outside:
+            names = await people(outside)
+            listed = ", ".join((names.get(u) or {}).get("username", "?") for u in outside[:10])
+            warnings.append(f"Already signed up but now outside the rating limits (they stay in; remove them if needed): {listed}"
+                            + (f" and {len(outside) - 10} more" if len(outside) > 10 else "") + ".")
+
+    shown = [k for k in changed if k not in ("description", "mode") and k not in T_EDIT_SCHEDULE]
+    if shown:                                     # schedule changes are announced by _save_schedule
+        labels = list(dict.fromkeys(T_EDIT_LABELS.get(k, k) for k in shown))
+        body = "Changed: " + ", ".join(labels) + ". Open the tournament page for the details."
+        ref = f"t{tid}-edit-{time.time_ns()}"
+        for uid in await _participant_ids(t):
+            await _tnotify(uid, "tournament", f"📝 {t['name']} was updated", body, tid, ref)
+    return warnings
 
 
 @app.post("/api/tournaments/{tid}/signup")
@@ -5712,6 +5972,14 @@ def _page_route(filename: str):
 
 for _path, _file in PAGES.items():
     app.add_api_route(_path, _page_route(_file), methods=["GET"], include_in_schema=False)
+
+
+@app.get("/tournament/{tid}/edit", include_in_schema=False)
+async def tournament_edit_page(request: Request, tid: str):
+    """The create form in edit mode (the page reads the tournament id from the address)."""
+    if not tid.isdigit():
+        raise HTTPException(status_code=404)
+    return render_page("tournament_new.html", request)
 
 
 @app.get("/tournament/{tid}", include_in_schema=False)
